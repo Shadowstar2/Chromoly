@@ -120,13 +120,13 @@ class StructLayoutParityTest {
 
     @Test
     fun `live rust cdylib parity and end-to-end raycast round-trip`() {
-        val libPath = NativeLibraryLoader.resolveLibraryPath()
+        val resolved = NativeLibraryLoader.resolveAndExtract(version = "1.0.0")
         assumeTrue(
-            libPath != null,
-            "Skipping live FFM test because native library (${NativeLibraryLoader.platformLibraryFileName()}) is not built yet.",
+            resolved != null,
+            "Skipping live FFM test because native library (${NativeLibraryLoader.embeddedResourcePath()}) is not bundled or built yet.",
         )
 
-        val native = ChromolyNative.load(libPath!!)
+        val native = ChromolyNative.load(resolved!!.path)
         assertEquals(ProtocolConstants.PROTOCOL_VERSION.toInt(), native.abiVersion())
         native.verifyStructSizes()
 
@@ -160,6 +160,7 @@ class StructLayoutParityTest {
             assertEquals(false, hits[1].hit)
         } finally {
             assertTrue(runtime.shutdown(2_000L))
+            NativeLibraryLoader.cleanup(resolved)
         }
     }
 }
