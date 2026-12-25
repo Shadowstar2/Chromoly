@@ -1,11 +1,12 @@
 # Chromoly
 
-Chromoly **v1.0.0** is an off-heap Rust compute bridge for **Paper 1.21+** built with **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
+Chromoly **v1.0.0** is a **single-JAR drop-in** Paper 1.21+ plugin backed by an off-heap Rust compute bridge using **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
 
 > **Scope (v1.0.0):** Paper 1.21+ only. Folia support and region-routing abstractions are intentionally out of scope for v1.0.0. Zero `.java` source files are used.
 
 ## Architecture Overview
 
+- **Single-JAR Distribution:** Gradle automatically compiles `rust-core` (`cargo build --release`) and embeds the platform `cdylib` inside the Shadow JAR under `natives/<os>-<arch>/`. At runtime, `ChromolyPlugin` extracts the matching binary to `plugins/Chromoly/natives/<os>-<arch>/<stem>-<version>-<sha256_16>.<ext>`, verifies its SHA-256 hash, prunes older extracted versions (best-effort), and loads it via FFM `SymbolLookup.libraryLookup`.
 - **Memory & FFM:** A single process-wide `Arena.ofShared()` allocation backs both SPSC ring buffers and a pre-allocated off-heap payload slab, accessed via Kotlin FFM (`MemorySegment`, `ValueLayout`, `VarHandle`, `Linker`).
 - **Topology:** One SPSC channel pair (`cmdRing`: JVM → Rust commands, `cplRing`: Rust → JVM completions). Paper's main tick thread is the sole producer on `cmdRing` and sole consumer on `cplRing`, drained once per tick.
 - **Cache-line Isolation:** Ring `head` (offset `64`) and `tail` (offset `128`) indices are separated by 64-byte cache-line padding to eliminate false sharing.
@@ -33,36 +34,58 @@ Chromoly **v1.0.0** is an off-heap Rust compute bridge for **Paper 1.21+** built
 - **Gradle 8.9+**
 - **Rust toolchain (`cargo`, `rustc`)** with MSVC (Windows) or GCC/Clang (Linux/macOS)
 
-## Native Library Naming & Placement
+## Embedded Native Layout
 
-Place the compiled `rust-core` cdylib in `plugins/Chromoly/native/` (or directly in `plugins/Chromoly/`), or override its path with `-Dchromoly.native.path=<path>`:
+| Platform (`<os>-<arch>`) | Embedded JAR Resource Path |
+|---|---|
+| Windows x86_64 | `natives/windows-x86_64/chromoly_core.dll` |
+| Linux x86_64 | `natives/linux-x86_64/libchromoly_core.so` |
+| Linux aarch64 | `natives/linux-aarch64/libchromoly_core.so` |
+| macOS aarch64 | `natives/macos-aarch64/libchromoly_core.dylib` |
+| macOS x86_64 | `natives/macos-x86_64/libchromoly_core.dylib` |
 
-| Operating System | Artifact Filename | Default Server Path |
-|---|---|---|
-| Windows | `chromoly_core.dll` | `plugins\Chromoly\native\chromoly_core.dll` |
-| Linux | `libchromoly_core.so` | `plugins/Chromoly/native/libchromoly_core.so` |
-| macOS | `libchromoly_core.dylib` | `plugins/Chromoly/native/libchromoly_core.dylib` |
+At runtime, `NativeLibraryLoader` checks in order:
+1. `-Dchromoly.native.path=/path/to/lib` (explicit override)
+2. Embedded resource `natives/<os>-<arch>/<library>` inside the Shadow JAR (SHA-256 verified, versioned filename, atomic move, safe reuse when unchanged)
+3. Local development fallbacks (`plugins/Chromoly/native/<lib>`, `plugins/Chromoly/<lib>`, `rust-core/target/release/<lib>`)
 
-## Build & Deploy (Windows PowerShell)
+## Single-JAR Build & Deploy (Windows PowerShell)
+
+`gradle build` automatically runs `buildRustCore` (`cargo build --release`), stages `chromoly_core.dll` into `natives/windows-x86_64/`, runs all tests against the embedded native binary, and produces a **single drop-in JAR**:
 
 ```powershell
-# 1. Build the Rust cdylib (release mode)
-Push-Location rust-core
-cargo build --release
-Pop-Location
-
-# 2. Build the shaded Kotlin plugin jar
+# 1. Build rust-core + embed into Shadow JAR + run tests
 gradle clean build
 
-# 3. Copy the plugin jar and native library to your Paper test server
-New-Item -ItemType Directory -Force -Path ".\run\plugins\Chromoly\native" | Out-Null
+# 2. Drop the single plugin JAR into your Paper test server
+New-Item -ItemType Directory -Force -Path ".\run\plugins" | Out-Null
 Copy-Item ".\build\libs\chromoly-1.0.0.jar" ".\run\plugins\" -Force
-Copy-Item ".\rust-core\target\release\chromoly_core.dll" ".\run\plugins\Chromoly\native\" -Force
 ```
 
-Optional Gradle convenience tasks are also registered:
-- `gradle buildRustCore`
-- `gradle testRustCore`
+> **Tip:** To inspect the embedded native entry inside the JAR:
+> ```powershell
+> jar tf .\build\libs\chromoly-1.0.0.jar | Select-String "natives/"
+> ```
+
+### Multi-Arch Native Bundling (Releases)
+
+To produce a universal release JAR containing binaries built across multiple OS/architecture CI runners:
+
+1. Collect each runner's compiled `cdylib` into a single folder matching the `natives/<os>-<arch>/` layout:
+   ```text
+   dist-natives/
+   ├── windows-x86_64/chromoly_core.dll
+   ├── linux-x86_64/libchromoly_core.so
+   ├── linux-aarch64/libchromoly_core.so
+   └── macos-aarch64/libchromoly_core.dylib
+   ```
+2. Build the Shadow JAR bundling all collected binaries (skipping the local Cargo build if packaging on a runner without Rust or cross-targets):
+   ```powershell
+   gradle clean shadowJar -PskipRustBuild=true "-PnativesDir=.\dist-natives"
+   ```
+   *(Alternatively, omit `-PskipRustBuild=true` to also compile and bundle the current host platform automatically.)*
+
+You can also place prebuilt binaries directly under `src/main/resources/natives/<os>-<arch>/` (ignored by Git via `.gitignore` rules on `*.dll`, `*.so`, `*.dylib`).
 
 ## Starting Paper 1.21+
 
@@ -87,16 +110,16 @@ java -Xms2G -Xmx2G --enable-native-access=ALL-UNNAMED -jar paper-1.21.jar --nogu
 ## Running Tests
 
 ```powershell
-# Kotlin/Gradle tests (SPSC wrap-around, epoch_gen rejection, layout parity)
+# Kotlin/Gradle tests (SPSC wrap-around, epoch_gen rejection, layout parity, embedded extraction + live FFM)
 gradle test
 
 # Rust core tests (layout assertions, u64::MAX wrap-around, Rayon raycaster, worker shutdown)
-Push-Location rust-core
-cargo test
-Pop-Location
+gradle testRustCore
 ```
 
-If `rust-core/target/release/chromoly_core.dll` (or `.so` / `.dylib`) is built, `StructLayoutParityTest` automatically executes the live FFM ABI parity and end-to-end Rayon raycast round-trip test. You can also point directly to a binary:
+`EmbeddedNativeExtractionTest` and `StructLayoutParityTest` automatically verify extraction, SHA-256 integrity, reuse/repair safety, stale-file pruning, and live `SymbolLookup.libraryLookup` round-trips against the embedded `natives/<os>-<arch>/` binary.
+
+To override the native library path during development or testing:
 
 ```powershell
 gradle test "-Dchromoly.native.path=C:\path\to\chromoly_core.dll"
