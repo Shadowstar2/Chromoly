@@ -5,15 +5,16 @@ import java.lang.foreign.MemorySegment
 import java.util.concurrent.CompletableFuture
 
 /**
- * Chromoly v1.0.0 MVP batched raycasting service.
+ * Chromoly v1.0.0 batched raycasting service.
  *
- * Writes flat [RayInput] structs (and optional dynamic `EntityAabb` snapshots) into the
- * shared off-heap payload slab, dispatches over the SPSC command ring to Rust/Rayon,
- * and decodes flat [RayHit] structs from the slab when completions are drained on the
- * Paper main tick.
+ * Uses reusable main-thread [SlabStagingBuffers] and bulk [MemorySegment.copy] transfers
+ * to write flat [RayInput] structs (and optional dynamic `EntityAabb` snapshots) into the
+ * shared off-heap payload slab, dispatches over the SPSC command ring to Rust/Rayon, and
+ * bulk-reads flat [RayHit] structs back when completions are drained on the Paper main tick.
  */
 class RaycastService(
     private val runtime: ChromolyRuntime,
+    internal val stagingBuffers: SlabStagingBuffers = SlabStagingBuffers(),
 ) {
     /** Maximum number of [RayInput] structs that fit in a single slab partition. */
     fun maxRaysPerBatch(): Int =
@@ -65,21 +66,11 @@ class RaycastService(
             outputBytes = outputBytesLong.toInt(),
             reserved = entityCount,
             writer = { slab, offset ->
-                var cursor = offset
-                for (i in 0 until rayCount) {
-                    rays[i].writeTo(slab, cursor)
-                    cursor += ProtocolConstants.RAY_INPUT_SIZE
-                }
-                entityWriter(slab, cursor)
+                stagingBuffers.copyRayInputs(rays, slab, offset)
+                entityWriter(slab, offset + rayInBytesLong)
             },
             decoder = { slab, offset, resultCount ->
-                val hits = ArrayList<RayHit>(resultCount)
-                var cursor = offset
-                for (i in 0 until resultCount) {
-                    hits.add(RayHit.readFrom(slab, cursor))
-                    cursor += ProtocolConstants.RAY_HIT_SIZE
-                }
-                hits
+                stagingBuffers.copyRayHits(slab, offset, resultCount)
             },
         )
     }
@@ -114,20 +105,10 @@ class RaycastService(
             inputBytes = inputBytesLong.toInt(),
             outputBytes = outputBytesLong.toInt(),
             writer = { slab, offset ->
-                var cursor = offset
-                for (i in 0 until count) {
-                    rays[i].writeTo(slab, cursor)
-                    cursor += ProtocolConstants.RAY_INPUT_SIZE
-                }
+                stagingBuffers.copyRayInputs(rays, slab, offset)
             },
             decoder = { slab, offset, resultCount ->
-                val hits = ArrayList<RayHit>(resultCount)
-                var cursor = offset
-                for (i in 0 until resultCount) {
-                    hits.add(RayHit.readFrom(slab, cursor))
-                    cursor += ProtocolConstants.RAY_HIT_SIZE
-                }
-                hits
+                stagingBuffers.copyRayHits(slab, offset, resultCount)
             },
         )
     }

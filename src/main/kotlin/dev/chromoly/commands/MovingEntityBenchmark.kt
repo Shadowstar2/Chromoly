@@ -4,8 +4,8 @@ import dev.chromoly.compute.BlockFace
 import dev.chromoly.compute.RayHit
 import dev.chromoly.compute.RayInput
 import dev.chromoly.compute.RaycastService
+import dev.chromoly.compute.SlabStagingBuffers
 import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.ProtocolLayouts
 import net.kyori.adventure.text.Component
 import java.lang.foreign.MemorySegment
 import kotlin.math.ceil
@@ -173,27 +173,27 @@ class MovingEntitySimulation(
         }
     }
 
-    /** Packs current entity hitboxes directly as flat 56-byte `EntityAabb` structs in off-heap memory. */
-    fun packIntoSegment(segment: MemorySegment, baseOffset: Long) {
-        var cursor = baseOffset
-        for (i in 0 until entityCount) {
-            val hw = halfW[i]
-            val px = posX[i]
-            val py = posY[i]
-            val pz = posZ[i]
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MIN_X, px - hw)
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MIN_Y, py)
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MIN_Z, pz - hw)
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MAX_X, px + hw)
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MAX_Y, py + height[i])
-            segment.set(ProtocolLayouts.LE_DOUBLE, cursor + ProtocolLayouts.ENTITY_MAX_Z, pz + hw)
-            segment.set(ProtocolLayouts.LE_INT, cursor + ProtocolLayouts.ENTITY_TARGET_ID, entityId[i])
-            segment.set(ProtocolLayouts.LE_BYTE, cursor + ProtocolLayouts.ENTITY_ACTIVE, if (active[i]) 1 else 0)
-            segment.set(ProtocolLayouts.LE_BYTE, cursor + 53L, 0)
-            segment.set(ProtocolLayouts.LE_BYTE, cursor + 54L, 0)
-            segment.set(ProtocolLayouts.LE_BYTE, cursor + 55L, 0)
-            cursor += ProtocolConstants.ENTITY_AABB_SIZE
-        }
+    /**
+     * Packs current entity hitboxes directly as flat 56-byte `EntityAabb` structs in off-heap
+     * memory via reusable [staging] buffers and a single bulk `MemorySegment.copy` call.
+     */
+    fun packIntoSegment(
+        segment: MemorySegment,
+        baseOffset: Long,
+        staging: SlabStagingBuffers,
+    ) {
+        staging.copyEntityAabbs(
+            entityCount = entityCount,
+            posX = posX,
+            posY = posY,
+            posZ = posZ,
+            halfW = halfW,
+            height = height,
+            targetId = entityId,
+            active = active,
+            dst = segment,
+            dstOffset = baseOffset,
+        )
     }
 
     private fun wrap(value: Double, min: Double, max: Double, span: Double): Double = when {
@@ -598,7 +598,7 @@ object EntityBenchmarkRunner {
                 listOf(
                     service.submitEntityBatch(batch, config.entities) { seg, off ->
                         val pStart = System.nanoTime()
-                        sim.packIntoSegment(seg, off)
+                        sim.packIntoSegment(seg, off, service.stagingBuffers)
                         packNanos += System.nanoTime() - pStart
                     },
                 )
@@ -606,7 +606,7 @@ object EntityBenchmarkRunner {
                 batch.chunked(maxRays).map { chunk ->
                     service.submitEntityBatch(chunk, config.entities) { seg, off ->
                         val pStart = System.nanoTime()
-                        sim.packIntoSegment(seg, off)
+                        sim.packIntoSegment(seg, off, service.stagingBuffers)
                         packNanos += System.nanoTime() - pStart
                     }
                 }
