@@ -1,0 +1,119 @@
+name: Build Chromoly (Linux + Windows)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build rust-core (linux-x86_64)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: rust-core
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+
+      - name: Run Rust unit tests
+        run: cargo test
+
+      - name: Build release cdylib
+        run: cargo build --release
+
+      - name: Inspect glibc compatibility
+        run: ldd target/release/libchromoly_core.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: rust-core/target/release/libchromoly_core.so
+          if-no-files-found: error
+
+  build-windows:
+    name: Build rust-core (windows-x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust-core
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+
+      - name: Run Rust unit tests
+        run: cargo test
+
+      - name: Build release cdylib
+        run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: rust-core/target/release/chromoly_core.dll
+          if-no-files-found: error
+
+  package:
+    name: Package universal Shadow JAR
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Download linux-x86_64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: src/main/resources/natives/linux-x86_64
+
+      - name: Download windows-x86_64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: src/main/resources/natives/windows-x86_64
+
+      - name: Build and test universal Shadow JAR
+        run: gradle clean build -PskipRustBuild=true --no-daemon
+
+      - name: Verify both native binaries are embedded in the JAR
+        shell: bash
+        run: |
+          JAR_PATH="$(ls build/libs/chromoly-*.jar | grep -v -- '-thin\.jar$' | head -n 1)"
+          echo "Inspecting $JAR_PATH"
+          jar tf "$JAR_PATH" | grep -E '^natives/(linux-x86_64/libchromoly_core\.so|windows-x86_64/chromoly_core\.dll)$' | sort
+          COUNT="$(jar tf "$JAR_PATH" | grep -Ec '^natives/(linux-x86_64/libchromoly_core\.so|windows-x86_64/chromoly_core\.dll)$')"
+          test "$COUNT" -eq 2
+
+      - name: Upload combined plugin JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromoly-universal-jar
+          path: |
+            build/libs/chromoly-*.jar
+            !build/libs/*-thin.jar
+          if-no-files-found: error
