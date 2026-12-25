@@ -159,10 +159,16 @@ tasks {
     shadowJar {
         archiveClassifier.set("")
         relocate("kotlin", "dev.chromoly.shaded.kotlin")
+        manifest {
+            attributes("Enable-Native-Access" to "ALL-UNNAMED")
+        }
     }
 
     jar {
         archiveClassifier.set("thin")
+        manifest {
+            attributes("Enable-Native-Access" to "ALL-UNNAMED")
+        }
     }
 
     build {

@@ -5,3 +5,7 @@ api-version: "1.21"
 description: Off-heap Rust-backed SPSC compute bridge for Paper 1.21+
 authors:
   - Shadowstar2
+permissions:
+  chromoly.admin:
+    description: Allows running Chromoly status and raycast benchmark commands.
+    default: op
