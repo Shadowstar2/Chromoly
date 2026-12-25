@@ -1,0 +1,2 @@
+# Exclude local PowerShell launch helper from GitHub Linguist language stats
+*.ps1 linguist-detectable=false
