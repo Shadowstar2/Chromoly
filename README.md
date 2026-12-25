@@ -107,10 +107,25 @@ java -Xms2G -Xmx2G --enable-preview --enable-native-access=ALL-UNNAMED -jar pape
 java -Xms2G -Xmx2G --enable-native-access=ALL-UNNAMED -jar paper-1.21.jar --nogui
 ```
 
+#### `JDK_JAVA_OPTIONS` Fallback
+
+If your host or panel does not allow editing the `java` command line directly, set `JDK_JAVA_OPTIONS` in the environment before starting Paper:
+
+```powershell
+# Windows PowerShell
+$env:JDK_JAVA_OPTIONS = "--enable-native-access=ALL-UNNAMED"
+# (On Java 21, append --enable-preview)
+```
+
+```bash
+# Linux / macOS
+export JDK_JAVA_OPTIONS="--enable-native-access=ALL-UNNAMED"
+```
+
 ## Running Tests
 
 ```powershell
-# Kotlin/Gradle tests (SPSC wrap-around, epoch_gen rejection, layout parity, embedded extraction + live FFM)
+# Kotlin/Gradle tests (SPSC wrap-around, epoch_gen rejection, layout parity, embedded extraction, benchmark math/validation)
 gradle test
 
 # Rust core tests (layout assertions, u64::MAX wrap-around, Rayon raycaster, worker shutdown)
@@ -124,6 +139,17 @@ To override the native library path during development or testing:
 ```powershell
 gradle test "-Dchromoly.native.path=C:\path\to\chromoly_core.dll"
 ```
+
+## Commands & Permissions
+
+Registered via Paper 1.21+ **Brigadier** (`LifecycleEvents.COMMANDS`) and gated by `chromoly.admin` (`default: op` in `paper-plugin.yml`):
+
+- `/chromoly status` (alias `/cml status`) — shows active `epoch_gen`, completed/pending/dropped counts, free slab slots, and native-access status.
+- `/chromoly bench [raysPerTick] [ticks]` — runs two back-to-back benchmarks on identical ray batches (defaults: `4096` rays/tick, `100` ticks) and prints a summary to both the sender and server console:
+  1. **JVM Baseline:** pure Kotlin main-thread ray-vs-floor (`y < 0`) math, avg & p99 tick duration (ms), and JVM heap delta.
+  2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` into `chromoly_core`, avg & p99 round-trip tick duration (ms), and JVM heap delta.
+
+Both `jar` and `shadowJar` also include `Enable-Native-Access: ALL-UNNAMED` in `META-INF/MANIFEST.MF`, and `ChromolyPlugin.onEnable()` logs a one-line diagnostic tip if native access is not enabled for `ALL-UNNAMED`.
 
 ## Git & Release Conventions
 
