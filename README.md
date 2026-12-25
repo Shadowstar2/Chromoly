@@ -36,13 +36,17 @@ Chromoly **v1.0.0** is a **single-JAR drop-in** Paper 1.21+ plugin backed by an 
 
 ## Embedded Native Layout
 
-| Platform (`<os>-<arch>`) | Embedded JAR Resource Path |
-|---|---|
-| Windows x86_64 | `natives/windows-x86_64/chromoly_core.dll` |
-| Linux x86_64 | `natives/linux-x86_64/libchromoly_core.so` |
-| Linux aarch64 | `natives/linux-aarch64/libchromoly_core.so` |
-| macOS aarch64 | `natives/macos-aarch64/libchromoly_core.dylib` |
-| macOS x86_64 | `natives/macos-x86_64/libchromoly_core.dylib` |
+Official release JARs bundle both **`linux-x86_64`** (`libchromoly_core.so`, built on `ubuntu-22.04` for broad glibc compatibility) and **`windows-x86_64`** (`chromoly_core.dll`) via [`.github/workflows/build.yml`](.github/workflows/build.yml), so the single JAR works out of the box on Linux Paper servers and Windows local testing.
+
+| Platform (`<os>-<arch>`) | Embedded JAR Resource Path | Bundled in Release JAR |
+|---|---|---|
+| Windows x86_64 | `natives/windows-x86_64/chromoly_core.dll` | Yes |
+| Linux x86_64 | `natives/linux-x86_64/libchromoly_core.so` | Yes (`ubuntu-22.04`) |
+| Linux aarch64 | `natives/linux-aarch64/libchromoly_core.so` | Build on host / `-PnativesDir` |
+| macOS aarch64 | `natives/macos-aarch64/libchromoly_core.dylib` | Build on host / `-PnativesDir` |
+| macOS x86_64 | `natives/macos-x86_64/libchromoly_core.dylib` | Build on host / `-PnativesDir` |
+
+If a matching native binary is missing for the detected `<os>-<arch>` platform, Chromoly logs a single-line error naming that platform and disables cleanly without throwing an unhandled exception.
 
 At runtime, `NativeLibraryLoader` checks in order:
 1. `-Dchromoly.native.path=/path/to/lib` (explicit override)
@@ -120,6 +124,8 @@ $env:JDK_JAVA_OPTIONS = "--enable-native-access=ALL-UNNAMED"
 ```bash
 # Linux / macOS
 export JDK_JAVA_OPTIONS="--enable-native-access=ALL-UNNAMED"
+# or directly on the command line:
+java -Xms2G -Xmx2G --enable-native-access=ALL-UNNAMED -jar paper-1.21.jar --nogui
 ```
 
 ## Running Tests
