@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,11 @@ pub const MSG_BATCH_RAYCAST: u16 = 1;
 pub const MSG_RESULT: u16 = 100;
 pub const MSG_SHUTDOWN_ACK: u16 = 254;
 pub const MSG_SHUTDOWN: u16 = 255;
+
+/// FrameHeader.flags bit selects the deterministic 512-entity multi-AABB slab scene.
+pub const FLAG_SCENE_MULTI_AABB: u32 = 1;
+/// Number of deterministic 3D entity AABBs tested per ray in multi-AABB mode.
+pub const AABB_SCENE_COUNT: usize = 512;
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_INVALID_HEADER: u32 = 1;
@@ -401,13 +406,249 @@ pub fn raycast_single(input: &RayInput) -> RayHit {
     }
 }
 
-/// Processes a batch of `RayInput` values in parallel with Rayon into `output`.
+/// Processes a batch of `RayInput` values in parallel with Rayon into `output`
+/// using the deterministic floor plane (`y < 0`).
 pub fn raycast_batch(inputs: &[RayInput], outputs: &mut [RayHit]) {
     inputs
         .par_iter()
         .zip(outputs.par_iter_mut())
         .for_each(|(input, out)| {
             *out = raycast_single(input);
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic 512-entity multi-AABB slab raycasting kernel
+// ---------------------------------------------------------------------------
+
+/// Axis-aligned bounding box for the deterministic static entity hitbox scene.
+#[derive(Clone, Copy, Debug)]
+pub struct Aabb {
+    pub target_id: i32,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+/// Returns the deterministic static scene of 512 entity-sized AABBs.
+///
+/// Every coordinate is an exact dyadic rational (multiple of 0.125) so Kotlin and Rust
+/// generate bit-for-bit identical boxes without floating-point rounding drift.
+pub fn static_aabb_scene() -> &'static [Aabb; AABB_SCENE_COUNT] {
+    static SCENE: OnceLock<[Aabb; AABB_SCENE_COUNT]> = OnceLock::new();
+    SCENE.get_or_init(|| {
+        std::array::from_fn(|id| {
+            let gx = (id % 32) as f64;
+            let gz = (id / 32) as f64;
+            let cx = (gx - 16.0) * 2.5 + 0.5;
+            let cz = gz * 2.5 + 4.0;
+            let base_y = ((id * 3) % 8) as f64 * 0.5;
+            Aabb {
+                target_id: id as i32,
+                min_x: cx - 0.375,
+                max_x: cx + 0.375,
+                min_y: base_y,
+                max_y: base_y + 1.75,
+                min_z: cz - 0.375,
+                max_z: cz + 0.375,
+            }
+        })
+    })
+}
+
+/// Tests a normalized ray against a single AABB using the slab method.
+/// Returns `Some((t_hit, face))` for the nearest entry intersection at `t >= 0`.
+#[inline]
+fn intersect_aabb_slab(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    aabb: &Aabb,
+    max_t: f64,
+) -> Option<(f64, u16)> {
+    let mut t_min = 0.0f64;
+    let mut t_max = max_t;
+    let mut hit_face = FACE_NONE;
+
+    // X slab
+    if ndx == 0.0 {
+        if ox < aabb.min_x || ox > aabb.max_x {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / ndx;
+        let t1 = (aabb.min_x - ox) * inv;
+        let t2 = (aabb.max_x - ox) * inv;
+        let (near, far, face) = if t1 <= t2 {
+            (t1, t2, FACE_WEST)
+        } else {
+            (t2, t1, FACE_EAST)
+        };
+        if near > t_min {
+            t_min = near;
+            hit_face = face;
+        }
+        if far < t_max {
+            t_max = far;
+        }
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    // Y slab
+    if ndy == 0.0 {
+        if oy < aabb.min_y || oy > aabb.max_y {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / ndy;
+        let t1 = (aabb.min_y - oy) * inv;
+        let t2 = (aabb.max_y - oy) * inv;
+        let (near, far, face) = if t1 <= t2 {
+            (t1, t2, FACE_DOWN)
+        } else {
+            (t2, t1, FACE_UP)
+        };
+        if near > t_min {
+            t_min = near;
+            hit_face = face;
+        }
+        if far < t_max {
+            t_max = far;
+        }
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    // Z slab
+    if ndz == 0.0 {
+        if oz < aabb.min_z || oz > aabb.max_z {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / ndz;
+        let t1 = (aabb.min_z - oz) * inv;
+        let t2 = (aabb.max_z - oz) * inv;
+        let (near, far, face) = if t1 <= t2 {
+            (t1, t2, FACE_NORTH)
+        } else {
+            (t2, t1, FACE_SOUTH)
+        };
+        if near > t_min {
+            t_min = near;
+            hit_face = face;
+        }
+        if far < t_max {
+            t_max = far;
+        }
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    if t_max >= 0.0 && t_min >= 0.0 && t_min <= max_t {
+        Some((t_min, hit_face))
+    } else {
+        None
+    }
+}
+
+/// Tests a single ray against all 512 AABBs in [static_aabb_scene] and returns the closest hit.
+/// Encodes `target_id` in `RayHit.block_x` (`-1` on miss) and hit normal in `RayHit.face`.
+#[inline]
+pub fn raycast_multi_aabb_single(input: &RayInput, scene: &[Aabb; AABB_SCENE_COUNT]) -> RayHit {
+    let miss = RayHit {
+        hit_x: 0.0,
+        hit_y: 0.0,
+        hit_z: 0.0,
+        distance: 0.0,
+        ray_id: input.ray_id,
+        block_x: -1,
+        block_y: 0,
+        block_z: 0,
+        face: FACE_NONE,
+        hit: 0,
+        reserved: 0,
+    };
+
+    if !input.max_distance.is_finite() || input.max_distance <= 0.0 {
+        return miss;
+    }
+    if !input.origin_x.is_finite() || !input.origin_y.is_finite() || !input.origin_z.is_finite() {
+        return miss;
+    }
+
+    let dx = input.dir_x as f64;
+    let dy = input.dir_y as f64;
+    let dz = input.dir_z as f64;
+    let len_sq = dx * dx + dy * dy + dz * dz;
+    if !len_sq.is_finite() || len_sq <= f64::EPSILON {
+        return miss;
+    }
+
+    let inv_len = 1.0 / len_sq.sqrt();
+    let ndx = dx * inv_len;
+    let ndy = dy * inv_len;
+    let ndz = dz * inv_len;
+
+    let mut best_t = input.max_distance as f64;
+    let mut best_target = -1i32;
+    let mut best_face = FACE_NONE;
+
+    for aabb in scene.iter() {
+        if let Some((t, face)) = intersect_aabb_slab(
+            input.origin_x,
+            input.origin_y,
+            input.origin_z,
+            ndx,
+            ndy,
+            ndz,
+            aabb,
+            best_t,
+        ) {
+            if best_target == -1 || t < best_t {
+                best_t = t;
+                best_target = aabb.target_id;
+                best_face = face;
+            }
+        }
+    }
+
+    if best_target < 0 {
+        return miss;
+    }
+
+    RayHit {
+        hit_x: input.origin_x + ndx * best_t,
+        hit_y: input.origin_y + ndy * best_t,
+        hit_z: input.origin_z + ndz * best_t,
+        distance: best_t as f32,
+        ray_id: input.ray_id,
+        block_x: best_target,
+        block_y: 0,
+        block_z: 0,
+        face: best_face,
+        hit: 1,
+        reserved: 0,
+    }
+}
+
+/// Processes a batch of `RayInput` values in parallel with Rayon against all 512 static AABBs.
+pub fn raycast_multi_aabb_batch(inputs: &[RayInput], outputs: &mut [RayHit]) {
+    let scene = static_aabb_scene();
+    inputs
+        .par_iter()
+        .zip(outputs.par_iter_mut())
+        .for_each(|(input, out)| {
+            *out = raycast_multi_aabb_single(input, scene);
         });
 }
 
@@ -540,7 +781,11 @@ fn handle_batch_raycast(req: &RingSlot, slab: &SlabView) -> RingSlot {
         return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
     };
 
-    raycast_batch(inputs, outputs);
+    if (req.header.flags & FLAG_SCENE_MULTI_AABB) != 0 {
+        raycast_multi_aabb_batch(inputs, outputs);
+    } else {
+        raycast_batch(inputs, outputs);
+    }
 
     build_result_slot(
         req,
@@ -852,6 +1097,41 @@ mod tests {
 
         assert_eq!(hits[2].hit, 0);
         assert_eq!(hits[2].ray_id, 3);
+    }
+
+    #[test]
+    fn multi_aabb_scene_returns_closest_hit_and_normal() {
+        let scene = static_aabb_scene();
+        assert_eq!(scene.len(), AABB_SCENE_COUNT);
+
+        // Box 16 sits at cx = (16 - 16)*2.5 + 0.5 = 0.5, cz = 4.0, base_y = 0.0, max_y = 1.75
+        // x in [0.125, 0.875], y in [0.0, 1.75], z in [3.625, 4.375]
+        let ray = RayInput {
+            origin_x: 0.5,
+            origin_y: 0.875,
+            origin_z: 0.0,
+            dir_x: 0.0,
+            dir_y: 0.0,
+            dir_z: 1.0,
+            max_distance: 64.0,
+            ray_id: 7,
+            mask: 0,
+        };
+        let hit = raycast_multi_aabb_single(&ray, scene);
+        assert_eq!(hit.hit, 1);
+        assert_eq!(hit.ray_id, 7);
+        assert_eq!(hit.block_x, 16); // closest target_id along +Z line
+        assert_eq!(hit.face, FACE_NORTH); // -Z entry face normal
+        assert!((hit.distance - 3.625).abs() < 1e-4);
+
+        // Ray firing away from the grid misses all 512 boxes.
+        let miss_ray = RayInput {
+            dir_z: -1.0,
+            ..ray
+        };
+        let miss = raycast_multi_aabb_single(&miss_ray, scene);
+        assert_eq!(miss.hit, 0);
+        assert_eq!(miss.block_x, -1);
     }
 
     #[test]
