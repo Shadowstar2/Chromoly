@@ -148,7 +148,7 @@ class MovingEntityBenchmarkTest {
                 val jvmHits = JvmDynamicEntityRaycaster.raycastBatch(rays, snap)
 
                 val future = service.submitEntityBatch(rays, sim.entityCount) { seg, off ->
-                    sim.packIntoSegment(seg, off)
+                    sim.packIntoSegment(seg, off, service.stagingBuffers)
                 }
                 val deadline = System.currentTimeMillis() + 5_000L
                 while (!future.isDone && System.currentTimeMillis() < deadline) {
