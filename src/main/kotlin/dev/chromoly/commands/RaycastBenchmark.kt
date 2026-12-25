@@ -56,8 +56,8 @@ data class BenchmarkConfig(
 }
 
 /**
- * Aggregate timing, Paper 50 ms tick-budget percentage, heap delta, and allocation rate
- * statistics for a single benchmark backend.
+ * Aggregate timing (main-thread MSPT vs async round-trip), Paper 50 ms tick-budget
+ * percentages, heap delta, and allocation rate statistics for a single benchmark backend.
  */
 data class BenchmarkStats(
     val label: String,
@@ -65,8 +65,10 @@ data class BenchmarkStats(
     val raysPerTick: Int,
     val hits: Long,
     val misses: Long,
-    val avgTickMs: Double,
-    val p99TickMs: Double,
+    val avgMainMs: Double,
+    val p99MainMs: Double,
+    val avgRoundTripMs: Double,
+    val p99RoundTripMs: Double,
     val totalDurationMs: Double,
     val heapDeltaBytes: Long,
     val allocatedBytes: Long,
@@ -74,13 +76,21 @@ data class BenchmarkStats(
     val totalRays: Long
         get() = ticks.toLong() * raysPerTick.toLong()
 
-    /** Average tick duration as a percentage of the 50 ms Paper tick budget. */
-    val avgBudgetPct: Double
-        get() = (avgTickMs / PAPER_TICK_BUDGET_MS) * 100.0
+    /** Average main-thread time as a percentage of the 50 ms Paper tick budget. */
+    val avgMainBudgetPct: Double
+        get() = (avgMainMs / PAPER_TICK_BUDGET_MS) * 100.0
 
-    /** p99 tick duration as a percentage of the 50 ms Paper tick budget. */
-    val p99BudgetPct: Double
-        get() = (p99TickMs / PAPER_TICK_BUDGET_MS) * 100.0
+    /** p99 main-thread time as a percentage of the 50 ms Paper tick budget. */
+    val p99MainBudgetPct: Double
+        get() = (p99MainMs / PAPER_TICK_BUDGET_MS) * 100.0
+
+    /** Average async round-trip time as a percentage of the 50 ms Paper tick budget. */
+    val avgRoundTripBudgetPct: Double
+        get() = (avgRoundTripMs / PAPER_TICK_BUDGET_MS) * 100.0
+
+    /** p99 async round-trip time as a percentage of the 50 ms Paper tick budget. */
+    val p99RoundTripBudgetPct: Double
+        get() = (p99RoundTripMs / PAPER_TICK_BUDGET_MS) * 100.0
 
     /** Estimated allocation rate in MB per tick (`totalPositiveDeltas / ticks`). */
     val allocMbPerTick: Double
@@ -93,8 +103,10 @@ data class BenchmarkStats(
     fun formatLine(): String {
         val heapMb = heapDeltaBytes / BYTES_PER_MB
         val sign = if (heapMb >= 0.0) "+" else ""
-        return "[$label] avg=${"%.3f".format(avgTickMs)} ms (${"%.1f".format(avgBudgetPct)}% of 50 ms) | " +
-            "p99=${"%.3f".format(p99TickMs)} ms (${"%.1f".format(p99BudgetPct)}% of 50 ms) | " +
+        return "[$label] main avg=${"%.3f".format(avgMainMs)} ms (${"%.1f".format(avgMainBudgetPct)}% of 50 ms) | " +
+            "main p99=${"%.3f".format(p99MainMs)} ms (${"%.1f".format(p99MainBudgetPct)}% of 50 ms) | " +
+            "rt avg=${"%.3f".format(avgRoundTripMs)} ms (${"%.1f".format(avgRoundTripBudgetPct)}%) | " +
+            "rt p99=${"%.3f".format(p99RoundTripMs)} ms (${"%.1f".format(p99RoundTripBudgetPct)}%) | " +
             "heap=${sign}${"%.2f".format(heapMb)} MB | " +
             "alloc=${"%.3f".format(allocMbPerTick)} MB/tick (${"%.2f".format(allocMbPerSec)} MB/s) | " +
             "hits=$hits | misses=$misses"
@@ -104,15 +116,19 @@ data class BenchmarkStats(
     fun toComponent(highlightColor: String): Component {
         val heapMb = heapDeltaBytes / BYTES_PER_MB
         val sign = if (heapMb >= 0.0) "+" else ""
-        val avgColor = budgetColor(avgBudgetPct)
-        val p99Color = budgetColor(p99BudgetPct)
+        val mainAvgColor = budgetColor(avgMainBudgetPct)
+        val mainP99Color = budgetColor(p99MainBudgetPct)
+        val rtAvgColor = budgetColor(avgRoundTripBudgetPct)
+        val rtP99Color = budgetColor(p99RoundTripBudgetPct)
         val s = ChromolyPalette.SLATE
         val d = ChromolyPalette.DIM
         val w = ChromolyPalette.WHITE
         return ChromolyPalette.render(
             "<$highlightColor><b>$label</b></$highlightColor> " +
-                "<$s>avg</$s> <$w>${"%.3f".format(avgTickMs)} ms</$w> <$avgColor>(${"%.1f".format(avgBudgetPct)}%)</$avgColor> " +
-                "<$d>│</$d> <$s>p99</$s> <$w>${"%.3f".format(p99TickMs)} ms</$w> <$p99Color>(${"%.1f".format(p99BudgetPct)}%)</$p99Color> " +
+                "<$s>main</$s> <$w>${"%.3f".format(avgMainMs)}/${"%.3f".format(p99MainMs)} ms</$w> " +
+                "<$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}%</$mainAvgColor><$s>/</$s><$mainP99Color>${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color> " +
+                "<$d>│</$d> <$s>rt</$s> <$w>${"%.3f".format(avgRoundTripMs)}/${"%.3f".format(p99RoundTripMs)} ms</$w> " +
+                "<$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}%</$rtAvgColor><$s>/</$s><$rtP99Color>${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color> " +
                 "<$d>│</$d> <$s>heap</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> " +
                 "<$d>│</$d> <$s>alloc</$s> <$w>${"%.3f".format(allocMbPerTick)} MB/t</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s> " +
                 "<$d>│</$d> <$s>hits</$s> <$w>$hits</$w>",
@@ -354,17 +370,7 @@ object RaycastBenchmarkRunner {
         return batch
     }
 
-    /** Computes mean, nearest-rank p99 (ms), budget percentages, and allocation rate from samples. */
-    fun computeStats(
-        label: String,
-        config: BenchmarkConfig,
-        samplesNanos: LongArray,
-        hits: Long,
-        misses: Long,
-        heapDeltaBytes: Long,
-        allocatedBytes: Long = heapDeltaBytes.coerceAtLeast(0L),
-    ): BenchmarkStats {
-        require(samplesNanos.isNotEmpty()) { "samplesNanos must not be empty" }
+    private fun computeMeanAndP99Ms(samplesNanos: LongArray): Triple<Double, Double, Double> {
         var sum = 0.0
         for (ns in samplesNanos) {
             sum += ns.toDouble()
@@ -375,6 +381,24 @@ object RaycastBenchmarkRunner {
         sorted.sort()
         val p99Index = (ceil(sorted.size * 0.99).toInt() - 1).coerceIn(0, sorted.lastIndex)
         val p99Ms = sorted[p99Index] / 1_000_000.0
+        return Triple(avgMs, p99Ms, totalMs)
+    }
+
+    /** Computes mean, nearest-rank p99 (ms), budget percentages, and allocation rate from samples. */
+    fun computeStats(
+        label: String,
+        config: BenchmarkConfig,
+        mainThreadSamplesNanos: LongArray,
+        roundTripSamplesNanos: LongArray = mainThreadSamplesNanos,
+        hits: Long,
+        misses: Long,
+        heapDeltaBytes: Long,
+        allocatedBytes: Long = heapDeltaBytes.coerceAtLeast(0L),
+    ): BenchmarkStats {
+        require(mainThreadSamplesNanos.isNotEmpty()) { "mainThreadSamplesNanos must not be empty" }
+        require(roundTripSamplesNanos.isNotEmpty()) { "roundTripSamplesNanos must not be empty" }
+        val (avgMainMs, p99MainMs, _) = computeMeanAndP99Ms(mainThreadSamplesNanos)
+        val (avgRtMs, p99RtMs, totalRtMs) = computeMeanAndP99Ms(roundTripSamplesNanos)
 
         return BenchmarkStats(
             label = label,
@@ -382,9 +406,11 @@ object RaycastBenchmarkRunner {
             raysPerTick = config.raysPerTick,
             hits = hits,
             misses = misses,
-            avgTickMs = avgMs,
-            p99TickMs = p99Ms,
-            totalDurationMs = totalMs,
+            avgMainMs = avgMainMs,
+            p99MainMs = p99MainMs,
+            avgRoundTripMs = avgRtMs,
+            p99RoundTripMs = p99RtMs,
+            totalDurationMs = totalRtMs,
             heapDeltaBytes = heapDeltaBytes,
             allocatedBytes = allocatedBytes,
         )
@@ -394,8 +420,15 @@ object RaycastBenchmarkRunner {
     fun usedHeapBytes(runtime: Runtime = Runtime.getRuntime()): Long =
         runtime.totalMemory() - runtime.freeMemory()
 
+    /** Runs `System.gc()` before each phase to minimize mid-run G1GC skew on heap metrics. */
+    fun runPrePhaseGc() {
+        System.gc()
+        Thread.yield()
+    }
+
     /** Runs the pure Kotlin main-thread 512-AABB slab intersection baseline benchmark. */
     fun runJvmBaseline(config: BenchmarkConfig, batches: List<List<RayInput>>): BenchmarkStats {
+        runPrePhaseGc()
         val samples = LongArray(batches.size)
         var hits = 0L
         var misses = 0L
@@ -421,7 +454,8 @@ object RaycastBenchmarkRunner {
         return computeStats(
             label = "JVM Baseline",
             config = config,
-            samplesNanos = samples,
+            mainThreadSamplesNanos = samples,
+            roundTripSamplesNanos = samples,
             hits = hits,
             misses = misses,
             heapDeltaBytes = heapDelta,
@@ -429,15 +463,21 @@ object RaycastBenchmarkRunner {
         )
     }
 
-    /** Runs the Chromoly Rust (FFM + Rayon) 512-AABB slab intersection round-trip benchmark. */
+    /**
+     * Runs the Chromoly Rust (FFM + Rayon) 512-AABB slab intersection benchmark, measuring
+     * Main-Thread Time (`submitBatch` + non-empty `drainCompletions`) separately from full
+     * Async Round-Trip Time.
+     */
     fun runRustBenchmark(
         config: BenchmarkConfig,
         batches: List<List<RayInput>>,
         service: RaycastService,
         timeoutPerTickMs: Long = 5_000L,
     ): BenchmarkStats {
+        runPrePhaseGc()
         val maxPerBatch = service.maxRaysPerBatch().coerceAtLeast(1)
-        val samples = LongArray(batches.size)
+        val mainSamples = LongArray(batches.size)
+        val roundTripSamples = LongArray(batches.size)
         var hits = 0L
         var misses = 0L
         var allocatedBytes = 0L
@@ -446,8 +486,8 @@ object RaycastBenchmarkRunner {
         for (tick in batches.indices) {
             val batch = batches[tick]
             val tickHeapBefore = usedHeapBytes()
-            val start = System.nanoTime()
 
+            val tickStart = System.nanoTime()
             val futures = if (batch.size <= maxPerBatch) {
                 listOf(service.submitBatch(batch, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB))
             } else {
@@ -455,11 +495,17 @@ object RaycastBenchmarkRunner {
                     service.submitBatch(it, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB)
                 }
             }
+            val submitNanos = System.nanoTime() - tickStart
 
             val deadline = System.currentTimeMillis() + timeoutPerTickMs
+            var drainWorkNanos = 0L
             var allDone = false
             while (!allDone) {
-                service.drainCompletions()
+                val drainStart = System.nanoTime()
+                val drained = service.drainCompletions()
+                if (drained > 0) {
+                    drainWorkNanos += System.nanoTime() - drainStart
+                }
                 allDone = futures.all { it.isDone }
                 if (!allDone) {
                     if (System.currentTimeMillis() >= deadline) {
@@ -468,12 +514,15 @@ object RaycastBenchmarkRunner {
                     Thread.onSpinWait()
                 }
             }
-            val elapsed = System.nanoTime() - start
+            val roundTripNanos = System.nanoTime() - tickStart
+            val mainThreadNanos = submitNanos + drainWorkNanos
+
             val tickHeapDelta = usedHeapBytes() - tickHeapBefore
             if (tickHeapDelta > 0L) {
                 allocatedBytes += tickHeapDelta
             }
-            samples[tick] = elapsed
+            mainSamples[tick] = mainThreadNanos
+            roundTripSamples[tick] = roundTripNanos
 
             for (f in futures) {
                 val results = f.get()
@@ -487,7 +536,8 @@ object RaycastBenchmarkRunner {
         return computeStats(
             label = "Chromoly Rust",
             config = config,
-            samplesNanos = samples,
+            mainThreadSamplesNanos = mainSamples,
+            roundTripSamplesNanos = roundTripSamples,
             hits = hits,
             misses = misses,
             heapDeltaBytes = heapDelta,

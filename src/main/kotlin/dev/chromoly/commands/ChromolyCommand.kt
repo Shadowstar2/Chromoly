@@ -174,17 +174,20 @@ class ChromolyCommand(
             return
         }
 
-        val rustWins = rustStats.avgTickMs < jvmStats.avgTickMs
-        val speedup = if (rustStats.avgTickMs > 0.0) jvmStats.avgTickMs / rustStats.avgTickMs else 0.0
-        val speedupColor = if (rustWins) e else warn
-        val rustLabelColor = if (rustWins) e else w
+        val rustWinsMain = rustStats.avgMainMs < jvmStats.avgMainMs
+        val mainSpeedup = if (rustStats.avgMainMs > 0.0) jvmStats.avgMainMs / rustStats.avgMainMs else 0.0
+        val rtSpeedup = if (rustStats.avgRoundTripMs > 0.0) jvmStats.avgRoundTripMs / rustStats.avgRoundTripMs else 0.0
+        val speedupColor = if (rustWinsMain) e else warn
+        val rtColor = if (rustStats.avgRoundTripMs < jvmStats.avgRoundTripMs) e else w
+        val rustLabelColor = if (rustWinsMain) e else w
 
         emit(sender, jvmStats.toComponent(SLATE_HEADER))
         emit(sender, rustStats.toComponent(rustLabelColor))
         emit(
             sender,
             ChromolyPalette.render(
-                "<$s>Result</$s> <$d>│</$d> <$s>speedup</$s> <$speedupColor><b>${"%.2f".format(speedup)}×</b></$speedupColor> " +
+                "<$s>Result</$s> <$d>│</$d> <$s>main speedup</$s> <$speedupColor><b>${"%.2f".format(mainSpeedup)}×</b></$speedupColor> " +
+                    "<$d>│</$d> <$s>rt speedup</$s> <$rtColor><b>${"%.2f".format(rtSpeedup)}×</b></$rtColor> " +
                     "<$d>│</$d> <$s>parity</$s> " +
                     if (jvmStats.hits == rustStats.hits && jvmStats.misses == rustStats.misses) {
                         "<$e>EXACT</$e>"
