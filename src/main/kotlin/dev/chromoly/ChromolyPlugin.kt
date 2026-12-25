@@ -77,6 +77,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
             )
         }
 
+        val platform = NativeLibraryLoader.platformClassifier()
         val expectedResource = NativeLibraryLoader.embeddedResourcePath()
         val resolved = try {
             NativeLibraryLoader.resolveAndExtract(
@@ -85,17 +86,18 @@ class ChromolyPlugin : JavaPlugin(), Listener {
                 classLoader = javaClass.classLoader,
             )
         } catch (t: Throwable) {
-            logger.severe("Failed to extract embedded native library '$expectedResource': ${t.message}")
+            logger.severe(
+                "Failed to extract native binary for platform '$platform' ('$expectedResource'): ${t.message}; disabling Chromoly.",
+            )
+            server.pluginManager.disablePlugin(this)
             return
         }
 
         if (resolved == null) {
-            logger.warning(
-                "Native library '$expectedResource' is not bundled in this JAR and no fallback was found. " +
-                    "Rebuild with `gradle build` or pass -D${NativeLibraryLoader.SYSTEM_PROPERTY_PATH}=/path/to/" +
-                    "${NativeLibraryLoader.platformLibraryFileName()}. " +
-                    "Remember to launch Paper with ${NativeAccessCheck.REQUIRED_FLAG}.",
+            logger.severe(
+                "Missing native binary for platform '$platform' (expected '$expectedResource' inside JAR); disabling Chromoly.",
             )
+            server.pluginManager.disablePlugin(this)
             return
         }
 
@@ -136,6 +138,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
             resolvedNative = null
             runtime = null
             raycastService = null
+            server.pluginManager.disablePlugin(this)
         }
     }
 
