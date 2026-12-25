@@ -95,6 +95,7 @@ tasks {
     val buildRustCore = register<Exec>("buildRustCore") {
         group = "rust"
         description = "Builds the rust-core cdylib in release mode using Cargo."
+        enabled = !skipRustBuild
         workingDir = file("rust-core")
         commandLine(resolveCargoExecutable(), "build", "--release")
         inputs.dir("rust-core/src")

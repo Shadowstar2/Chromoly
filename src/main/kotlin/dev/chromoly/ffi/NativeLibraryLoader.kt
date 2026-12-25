@@ -148,9 +148,11 @@ object NativeLibraryLoader {
             }
         }
 
-        val devRelease = Path.of("rust-core", "target", "release", fileName)
-        if (Files.isRegularFile(devRelease)) {
-            return ResolvedNative(path = devRelease, source = Source.FILESYSTEM_FALLBACK)
+        if (platformClassifier(osName, osArch) == platformClassifier()) {
+            val devRelease = Path.of("rust-core", "target", "release", fileName)
+            if (Files.isRegularFile(devRelease)) {
+                return ResolvedNative(path = devRelease, source = Source.FILESYSTEM_FALLBACK)
+            }
         }
 
         return null
