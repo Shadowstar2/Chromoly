@@ -154,14 +154,16 @@ Registered via Paper 1.21+ **Brigadier** (`LifecycleEvents.COMMANDS`) with **Spa
 |---|---|---|
 | `/chromoly` (alias `/cml`) | any `chromoly.*` node | Shows an indented help card of permitted subcommands. |
 | `/chromoly status` | `chromoly.status` | Multi-line health card: state, `epoch_gen`, batches, slab/ring sizing, and native access. |
-| `/chromoly bench [raysPerTick] [ticks]` | `chromoly.bench` | Runs back-to-back 512-AABB slab benchmarks (defaults from `config.yml`: `4096`, `100`). |
+| `/chromoly bench` | `chromoly.bench` | Shows a two-line usage hint for `rays` and `entities` benchmark subcommands. |
+| `/chromoly bench rays [raysPerTick] [ticks]` | `chromoly.bench` | Static 512-AABB raycast benchmark (defaults from `config.yml`: `4096`, `100`). |
+| `/chromoly bench entities [entities] [raysPerTick] [ticks]` | `chromoly.bench` | Moving-entity hitbox snapshot benchmark (defaults: `512` entities, `4096` rays/tick, `100` ticks). |
 | `/chromoly reload` | `chromoly.reload` | Hot-reloads `benchmark` and `diagnostics`, bumps `epoch_gen`, and flags changed `runtime.*` keys as restart-required. |
 
 `chromoly.*` (`default: op`) grants `chromoly.status`, `chromoly.bench`, and `chromoly.reload`.
 
 - **Benchmark metrics:**
-  1. **JVM Baseline:** pure Kotlin main-thread 512-AABB slab intersection (`System.gc()` when `gc-before-phase: true`), Main-Thread avg/p99 (ms and `% of 50 ms` Paper tick budget), net heap delta, and allocation rate (`MB/tick` and `MB/s`).
-  2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` (`FLAG_SCENE_MULTI_AABB`) into `chromoly_core`, Main-Thread Time (`submitBatch` + non-empty `drainCompletions`) reported separately from Async Round-Trip Time (both vs. the 50 ms budget), net heap delta, and allocation rate (`MB/tick` and `MB/s`).
+  1. **JVM Baseline:** pure Kotlin main-thread slab intersection (`System.gc()` when `gc-before-phase: true`), Main-Thread avg/p99 (ms and `% of 50 ms` Paper tick budget), net heap delta, and allocation rate (`MB/tick` and `MB/s`), plus Snapshot/Pack Time on `entities`.
+  2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` (`MSG_BATCH_RAYCAST` / `MSG_BATCH_RAYCAST_ENTITIES`) into `chromoly_core`, Snapshot/Pack Time (on `entities`), Main-Thread Time (`submit` + non-empty `drainCompletions`), and Async Round-Trip Time reported separately (vs. the 50 ms budget), plus net heap delta and allocation rate (`MB/tick` and `MB/s`).
 
 - **Configuration (`plugins/Chromoly/config.yml`):** generated automatically via `saveDefaultConfig()`.
   - `runtime` (*restart required* — never hot-swapped or resized live): `slab-size-mb` (`16`), `ring-capacity` (`4096`, power of two), `worker-shutdown-timeout-ms` (`2000`).
