@@ -12,7 +12,10 @@ import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.scheduler.BukkitTask
 
 /**
- * Chromoly v1.0.0 Paper 1.21+ entrypoint.
+ * Chromoly v1.0.0 Paper 1.21+ entrypoint (single-JAR drop-in plugin).
+ *
+ * Extracts the embedded `natives/<os>-<arch>/<library>` Rust cdylib with SHA-256 verification
+ * and loads it via FFM `SymbolLookup.libraryLookup`.
  *
  * Runs strictly on Paper's main tick thread (no Folia region-routing abstractions):
  * - Single producer on `cmdRing`, single consumer on `cplRing` drained once per tick.
@@ -27,23 +30,35 @@ class ChromolyPlugin : JavaPlugin(), Listener {
         private set
 
     private var drainTask: BukkitTask? = null
+    private var resolvedNative: NativeLibraryLoader.ResolvedNative? = null
 
     override fun onEnable() {
-        val libFile = NativeLibraryLoader.platformLibraryFileName()
-        val libPath = NativeLibraryLoader.resolveLibraryPath(dataFolder.toPath())
+        val version = pluginMeta.version
+        val expectedResource = NativeLibraryLoader.embeddedResourcePath()
+        val resolved = try {
+            NativeLibraryLoader.resolveAndExtract(
+                pluginDataDir = dataFolder.toPath(),
+                version = version,
+                classLoader = javaClass.classLoader,
+            )
+        } catch (t: Throwable) {
+            logger.severe("Failed to extract embedded native library '$expectedResource': ${t.message}")
+            return
+        }
 
-        if (libPath == null) {
+        if (resolved == null) {
             logger.warning(
-                "Native library '$libFile' not found. Place it in " +
-                    "'${dataFolder.toPath().resolve("native")}' or pass " +
-                    "-D${NativeLibraryLoader.SYSTEM_PROPERTY_PATH}=/path/to/$libFile. " +
+                "Native library '$expectedResource' is not bundled in this JAR and no fallback was found. " +
+                    "Rebuild with `gradle build` or pass -D${NativeLibraryLoader.SYSTEM_PROPERTY_PATH}=/path/to/" +
+                    "${NativeLibraryLoader.platformLibraryFileName()}. " +
                     "Remember to launch Paper with --enable-native-access=ALL-UNNAMED.",
             )
             return
         }
 
+        resolvedNative = resolved
         try {
-            val nativeBridge = ChromolyNative.load(libPath)
+            val nativeBridge = ChromolyNative.load(resolved.path)
             val rt = ChromolyRuntime(
                 bridge = nativeBridge,
                 logger = logger,
@@ -64,10 +79,17 @@ class ChromolyPlugin : JavaPlugin(), Listener {
                 1L,
             )
 
-            logger.info("Chromoly v${pluginMeta.version} enabled using native library: $libPath")
+            val shaNote = resolved.shortSha256?.let { ", sha256=$it" } ?: ""
+            logger.info(
+                "Chromoly v$version enabled (native source=${resolved.source}, path=${resolved.path}$shaNote)",
+            )
         } catch (t: Throwable) {
-            logger.severe("Failed to initialize Chromoly native bridge from $libPath: ${t.message}")
-            runtime?.shutdown(ProtocolConstants.DEFAULT_SHUTDOWN_TIMEOUT_MS)
+            logger.severe("Failed to initialize Chromoly native bridge from ${resolved.path}: ${t.message}")
+            val clean = runtime?.shutdown(ProtocolConstants.DEFAULT_SHUTDOWN_TIMEOUT_MS) ?: true
+            if (clean) {
+                NativeLibraryLoader.cleanup(resolvedNative)
+            }
+            resolvedNative = null
             runtime = null
             raycastService = null
         }
@@ -88,6 +110,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
         if (rt != null) {
             val clean = rt.shutdown(ProtocolConstants.DEFAULT_SHUTDOWN_TIMEOUT_MS)
             if (clean) {
+                NativeLibraryLoader.cleanup(resolvedNative)
                 logger.info(
                     "Chromoly shut down cleanly (completed=${rt.completedBatches()}, droppedStale=${rt.droppedStaleFrames()}).",
                 )
@@ -96,6 +119,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
             }
         }
 
+        resolvedNative = null
         raycastService = null
         runtime = null
     }
