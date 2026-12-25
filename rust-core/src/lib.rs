@@ -23,6 +23,7 @@ pub const MAGIC: u32 = 0x434D_4C59; // "CMLY"
 pub const PROTOCOL_VERSION: u16 = 1;
 
 pub const MSG_BATCH_RAYCAST: u16 = 1;
+pub const MSG_BATCH_RAYCAST_ENTITIES: u16 = 2;
 pub const MSG_RESULT: u16 = 100;
 pub const MSG_SHUTDOWN_ACK: u16 = 254;
 pub const MSG_SHUTDOWN: u16 = 255;
@@ -56,6 +57,7 @@ pub const HEADER_SIZE: usize = 32;
 pub const SLOT_SIZE: usize = 64;
 pub const RAY_INPUT_SIZE: usize = 48;
 pub const RAY_HIT_SIZE: usize = 48;
+pub const ENTITY_AABB_SIZE: usize = 56;
 
 // ---------------------------------------------------------------------------
 // Wire-format structs (zero implicit padding, little-endian #[repr(C)])
@@ -119,6 +121,21 @@ pub struct RayHit {
     pub reserved: u8,
 }
 
+/// Flat moving-entity AABB snapshot written by the JVM into the shared off-heap slab.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct EntityAabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+    pub target_id: i32,
+    pub active: u8,
+    pub reserved: [u8; 3],
+}
+
 // Compile-time layout assertions to guard Kotlin/Rust ABI parity.
 const _: () = {
     assert!(size_of::<FrameHeader>() == HEADER_SIZE);
@@ -166,6 +183,18 @@ const _: () = {
     assert!(offset_of!(RayHit, face) == 44);
     assert!(offset_of!(RayHit, hit) == 46);
     assert!(offset_of!(RayHit, reserved) == 47);
+
+    assert!(size_of::<EntityAabb>() == ENTITY_AABB_SIZE);
+    assert!(align_of::<EntityAabb>() == 8);
+    assert!(offset_of!(EntityAabb, min_x) == 0);
+    assert!(offset_of!(EntityAabb, min_y) == 8);
+    assert!(offset_of!(EntityAabb, min_z) == 16);
+    assert!(offset_of!(EntityAabb, max_x) == 24);
+    assert!(offset_of!(EntityAabb, max_y) == 32);
+    assert!(offset_of!(EntityAabb, max_z) == 40);
+    assert!(offset_of!(EntityAabb, target_id) == 48);
+    assert!(offset_of!(EntityAabb, active) == 52);
+    assert!(offset_of!(EntityAabb, reserved) == 53);
 
     // Ensure head and tail occupy separate 64-byte cache lines.
     assert!(RING_HEAD_OFFSET == CACHE_LINE_SIZE);
@@ -652,6 +681,111 @@ pub fn raycast_multi_aabb_batch(inputs: &[RayInput], outputs: &mut [RayHit]) {
         });
 }
 
+/// Tests a single ray against a dynamic slice of flat `EntityAabb` snapshots (skipping inactive boxes).
+#[inline]
+pub fn raycast_dynamic_entities_single(input: &RayInput, entities: &[EntityAabb]) -> RayHit {
+    let miss = RayHit {
+        hit_x: 0.0,
+        hit_y: 0.0,
+        hit_z: 0.0,
+        distance: 0.0,
+        ray_id: input.ray_id,
+        block_x: -1,
+        block_y: 0,
+        block_z: 0,
+        face: FACE_NONE,
+        hit: 0,
+        reserved: 0,
+    };
+
+    if !input.max_distance.is_finite() || input.max_distance <= 0.0 {
+        return miss;
+    }
+    if !input.origin_x.is_finite() || !input.origin_y.is_finite() || !input.origin_z.is_finite() {
+        return miss;
+    }
+
+    let dx = input.dir_x as f64;
+    let dy = input.dir_y as f64;
+    let dz = input.dir_z as f64;
+    let len_sq = dx * dx + dy * dy + dz * dz;
+    if !len_sq.is_finite() || len_sq <= f64::EPSILON {
+        return miss;
+    }
+
+    let inv_len = 1.0 / len_sq.sqrt();
+    let ndx = dx * inv_len;
+    let ndy = dy * inv_len;
+    let ndz = dz * inv_len;
+
+    let mut best_t = input.max_distance as f64;
+    let mut best_target = -1i32;
+    let mut best_face = FACE_NONE;
+
+    for e in entities.iter() {
+        if e.active == 0 {
+            continue;
+        }
+        let aabb = Aabb {
+            target_id: e.target_id,
+            min_x: e.min_x,
+            min_y: e.min_y,
+            min_z: e.min_z,
+            max_x: e.max_x,
+            max_y: e.max_y,
+            max_z: e.max_z,
+        };
+        if let Some((t, face)) = intersect_aabb_slab(
+            input.origin_x,
+            input.origin_y,
+            input.origin_z,
+            ndx,
+            ndy,
+            ndz,
+            &aabb,
+            best_t,
+        ) {
+            if best_target == -1 || t < best_t {
+                best_t = t;
+                best_target = e.target_id;
+                best_face = face;
+            }
+        }
+    }
+
+    if best_target < 0 {
+        return miss;
+    }
+
+    RayHit {
+        hit_x: input.origin_x + ndx * best_t,
+        hit_y: input.origin_y + ndy * best_t,
+        hit_z: input.origin_z + ndz * best_t,
+        distance: best_t as f32,
+        ray_id: input.ray_id,
+        block_x: best_target,
+        block_y: 0,
+        block_z: 0,
+        face: best_face,
+        hit: 1,
+        reserved: 0,
+    }
+}
+
+/// Processes a batch of `RayInput` values in parallel with Rayon against a dynamic `EntityAabb` snapshot.
+pub fn raycast_dynamic_entities_batch(
+    inputs: &[RayInput],
+    entities: &[EntityAabb],
+    outputs: &mut [RayHit],
+) {
+    inputs
+        .par_iter()
+        .zip(outputs.par_iter_mut())
+        .for_each(|(input, out)| {
+            *out = raycast_dynamic_entities_single(input, entities);
+        });
+}
+
 // ---------------------------------------------------------------------------
 // Worker loop & runtime lifecycle
 // ---------------------------------------------------------------------------
@@ -796,6 +930,85 @@ fn handle_batch_raycast(req: &RingSlot, slab: &SlabView) -> RingSlot {
     )
 }
 
+fn handle_batch_raycast_entities(req: &RingSlot, slab: &SlabView) -> RingSlot {
+    let ray_count = req.item_count as usize;
+    let entity_count = req.reserved as usize;
+
+    let Some(ray_in_bytes) = ray_count.checked_mul(RAY_INPUT_SIZE) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    let Some(entity_bytes) = entity_count.checked_mul(ENTITY_AABB_SIZE) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    let Some(expected_in_bytes) = ray_in_bytes.checked_add(entity_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    let Some(expected_out_bytes) = ray_count.checked_mul(RAY_HIT_SIZE) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+
+    if req.header.payload_len as usize != expected_in_bytes {
+        return build_result_slot(req, MSG_RESULT, STATUS_INVALID_HEADER, 0, 0);
+    }
+    if (req.out_capacity as usize) < expected_out_bytes {
+        return build_result_slot(req, MSG_RESULT, STATUS_OUTPUT_TOO_SMALL, 0, 0);
+    }
+
+    let in_off = req.slab_offset as usize;
+    let out_off = req.out_slab_offset as usize;
+    let Some(in_end) = in_off.checked_add(expected_in_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    let Some(out_end) = out_off.checked_add(expected_out_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    if in_end > slab.len || out_end > slab.len {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    }
+    if in_off < out_end && out_off < in_end {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    }
+    if (in_off % align_of::<RayInput>()) != 0
+        || ((in_off + ray_in_bytes) % align_of::<EntityAabb>()) != 0
+        || (out_off % align_of::<RayHit>()) != 0
+    {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    }
+
+    if ray_count == 0 {
+        return build_result_slot(req, MSG_RESULT, STATUS_OK, 0, 0);
+    }
+
+    // SAFETY: Ranges are non-overlapping, bounds-checked against `slab.len`, and properly aligned.
+    let (ray_bytes, ent_bytes, out_bytes) = unsafe {
+        (
+            std::slice::from_raw_parts(slab.base.add(in_off), ray_in_bytes),
+            std::slice::from_raw_parts(slab.base.add(in_off + ray_in_bytes), entity_bytes),
+            std::slice::from_raw_parts_mut(slab.base.add(out_off), expected_out_bytes),
+        )
+    };
+
+    let Ok(inputs) = bytemuck::try_cast_slice::<u8, RayInput>(ray_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    };
+    let Ok(entities) = bytemuck::try_cast_slice::<u8, EntityAabb>(ent_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    };
+    let Ok(outputs) = bytemuck::try_cast_slice_mut::<u8, RayHit>(out_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    };
+
+    raycast_dynamic_entities_batch(inputs, entities, outputs);
+
+    build_result_slot(
+        req,
+        MSG_RESULT,
+        STATUS_OK,
+        expected_out_bytes as u32,
+        req.item_count,
+    )
+}
+
 fn worker_loop(cmd_ring: SpscRingView, cpl_ring: SpscRingView, slab: SlabView, exit_state: Arc<ExitState>) {
     let mut idle_iters = 0u32;
 
@@ -813,6 +1026,10 @@ fn worker_loop(cmd_ring: SpscRingView, cpl_ring: SpscRingView, slab: SlabView, e
                 match slot.header.msg_type {
                     MSG_BATCH_RAYCAST => {
                         let result = handle_batch_raycast(&slot, &slab);
+                        cpl_ring.push_blocking(&result);
+                    }
+                    MSG_BATCH_RAYCAST_ENTITIES => {
+                        let result = handle_batch_raycast_entities(&slot, &slab);
                         cpl_ring.push_blocking(&result);
                     }
                     MSG_SHUTDOWN => {
@@ -990,11 +1207,57 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_entities_skip_inactive_and_pick_closest_active() {
+        let entities = [
+            EntityAabb {
+                min_x: -0.5,
+                min_y: 0.0,
+                min_z: 3.0,
+                max_x: 0.5,
+                max_y: 2.0,
+                max_z: 4.0,
+                target_id: 10,
+                active: 0, // inactive — must be skipped
+                reserved: [0; 3],
+            },
+            EntityAabb {
+                min_x: -0.5,
+                min_y: 0.0,
+                min_z: 6.0,
+                max_x: 0.5,
+                max_y: 2.0,
+                max_z: 7.0,
+                target_id: 22,
+                active: 1,
+                reserved: [0; 3],
+            },
+        ];
+
+        let ray = RayInput {
+            origin_x: 0.0,
+            origin_y: 1.0,
+            origin_z: 0.0,
+            dir_x: 0.0,
+            dir_y: 0.0,
+            dir_z: 1.0,
+            max_distance: 32.0,
+            ray_id: 3,
+            mask: 0,
+        };
+        let hit = raycast_dynamic_entities_single(&ray, &entities);
+        assert_eq!(hit.hit, 1);
+        assert_eq!(hit.block_x, 22);
+        assert_eq!(hit.face, FACE_NORTH);
+        assert!((hit.distance - 6.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn struct_sizes_and_offsets_match_contract() {
         assert_eq!(size_of::<FrameHeader>(), 32);
         assert_eq!(size_of::<RingSlot>(), 64);
         assert_eq!(size_of::<RayInput>(), 48);
         assert_eq!(size_of::<RayHit>(), 48);
+        assert_eq!(size_of::<EntityAabb>(), 56);
         assert_eq!(RING_HEAD_OFFSET, 64);
         assert_eq!(RING_TAIL_OFFSET, 128);
     }
