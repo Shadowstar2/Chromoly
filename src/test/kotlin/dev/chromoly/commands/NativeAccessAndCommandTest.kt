@@ -47,38 +47,46 @@ class NativeAccessAndCommandTest {
     }
 
     @Test
-    fun `benchmark stats compute exact average, p99, 50ms budget pct, and allocation rate`() {
+    fun `benchmark stats compute exact main-thread, round-trip, 50ms budget pct, and allocation rate`() {
         val config = BenchmarkConfig(raysPerTick = 10, ticks = 100)
-        val samples = LongArray(100) { i -> (i + 1) * 1_000_000L } // 1ms..100ms (total = 5050ms = 5.05s)
+        val mainSamples = LongArray(100) { i -> (i + 1) * 500_000L } // 0.5ms..50ms
+        val rtSamples = LongArray(100) { i -> (i + 1) * 1_000_000L } // 1ms..100ms (total = 5050ms = 5.05s)
         val stats = RaycastBenchmarkRunner.computeStats(
             label = "Test",
             config = config,
-            samplesNanos = samples,
+            mainThreadSamplesNanos = mainSamples,
+            roundTripSamplesNanos = rtSamples,
             hits = 500L,
             misses = 500L,
             heapDeltaBytes = 2L * 1024L * 1024L,
             allocatedBytes = 10L * 1024L * 1024L,
         )
 
-        assertTrue(abs(stats.avgTickMs - 50.5) < 1e-6)
-        assertTrue(abs(stats.p99TickMs - 99.0) < 1e-6)
-        assertTrue(abs(stats.avgBudgetPct - 101.0) < 1e-6)
-        assertTrue(abs(stats.p99BudgetPct - 198.0) < 1e-6)
+        assertTrue(abs(stats.avgMainMs - 25.25) < 1e-6)
+        assertTrue(abs(stats.p99MainMs - 49.5) < 1e-6)
+        assertTrue(abs(stats.avgMainBudgetPct - 50.5) < 1e-6)
+        assertTrue(abs(stats.p99MainBudgetPct - 99.0) < 1e-6)
+        assertTrue(abs(stats.avgRoundTripMs - 50.5) < 1e-6)
+        assertTrue(abs(stats.p99RoundTripMs - 99.0) < 1e-6)
+        assertTrue(abs(stats.avgRoundTripBudgetPct - 101.0) < 1e-6)
+        assertTrue(abs(stats.p99RoundTripBudgetPct - 198.0) < 1e-6)
         assertTrue(abs(stats.allocMbPerTick - 0.1) < 1e-6)
         assertTrue(abs(stats.allocMbPerSec - (10.0 / 5.05)) < 1e-6)
         assertEquals(1000L, stats.totalRays)
 
         val formatted = stats.formatLine()
-        assertTrue(formatted.contains("avg=50.500 ms (101.0% of 50 ms)"), formatted)
-        assertTrue(formatted.contains("p99=99.000 ms (198.0% of 50 ms)"), formatted)
+        assertTrue(formatted.contains("main avg=25.250 ms (50.5% of 50 ms)"), formatted)
+        assertTrue(formatted.contains("main p99=49.500 ms (99.0% of 50 ms)"), formatted)
+        assertTrue(formatted.contains("rt avg=50.500 ms (101.0%)"), formatted)
+        assertTrue(formatted.contains("rt p99=99.000 ms (198.0%)"), formatted)
         assertTrue(formatted.contains("heap=+2.00 MB"), formatted)
         assertTrue(formatted.contains("alloc=0.100 MB/tick (1.98 MB/s)"), formatted)
 
         val componentText = PlainTextComponentSerializer.plainText()
             .serialize(stats.toComponent(ChromolyPalette.EMERALD))
         assertTrue(componentText.contains("Test"), componentText)
-        assertTrue(componentText.contains("50.500 ms"), componentText)
-        assertTrue(componentText.contains("101.0%"), componentText)
+        assertTrue(componentText.contains("25.250/49.500 ms"), componentText)
+        assertTrue(componentText.contains("50.500/99.000 ms"), componentText)
         assertTrue(componentText.contains("0.100 MB/t"), componentText)
     }
 
