@@ -7,6 +7,8 @@ import dev.chromoly.compute.RaycastService
 import dev.chromoly.ffi.ChromolyNative
 import dev.chromoly.ffi.NativeAccessCheck
 import dev.chromoly.ffi.NativeLibraryLoader
+import dev.chromoly.protocol.ProtocolConstants
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -45,9 +47,9 @@ class NativeAccessAndCommandTest {
     }
 
     @Test
-    fun `benchmark stats compute exact average and nearest-rank p99`() {
+    fun `benchmark stats compute exact average, p99, 50ms budget pct, and allocation rate`() {
         val config = BenchmarkConfig(raysPerTick = 10, ticks = 100)
-        val samples = LongArray(100) { i -> (i + 1) * 1_000_000L } // 1ms..100ms
+        val samples = LongArray(100) { i -> (i + 1) * 1_000_000L } // 1ms..100ms (total = 5050ms = 5.05s)
         val stats = RaycastBenchmarkRunner.computeStats(
             label = "Test",
             config = config,
@@ -55,67 +57,90 @@ class NativeAccessAndCommandTest {
             hits = 500L,
             misses = 500L,
             heapDeltaBytes = 2L * 1024L * 1024L,
+            allocatedBytes = 10L * 1024L * 1024L,
         )
 
         assertTrue(abs(stats.avgTickMs - 50.5) < 1e-6)
         assertTrue(abs(stats.p99TickMs - 99.0) < 1e-6)
+        assertTrue(abs(stats.avgBudgetPct - 101.0) < 1e-6)
+        assertTrue(abs(stats.p99BudgetPct - 198.0) < 1e-6)
+        assertTrue(abs(stats.allocMbPerTick - 0.1) < 1e-6)
+        assertTrue(abs(stats.allocMbPerSec - (10.0 / 5.05)) < 1e-6)
         assertEquals(1000L, stats.totalRays)
-        assertTrue(stats.formatLine().contains("avg=50.500 ms"))
-        assertTrue(stats.formatLine().contains("p99=99.000 ms"))
-        assertTrue(stats.formatLine().contains("+2.00 MiB"))
+
+        val formatted = stats.formatLine()
+        assertTrue(formatted.contains("avg=50.500 ms (101.0% of 50 ms)"), formatted)
+        assertTrue(formatted.contains("p99=99.000 ms (198.0% of 50 ms)"), formatted)
+        assertTrue(formatted.contains("heap=+2.00 MB"), formatted)
+        assertTrue(formatted.contains("alloc=0.100 MB/tick (1.98 MB/s)"), formatted)
+
+        val componentText = PlainTextComponentSerializer.plainText()
+            .serialize(stats.toComponent(ChromolyPalette.EMERALD))
+        assertTrue(componentText.contains("Test"), componentText)
+        assertTrue(componentText.contains("50.500 ms"), componentText)
+        assertTrue(componentText.contains("101.0%"), componentText)
+        assertTrue(componentText.contains("0.100 MB/t"), componentText)
     }
 
     @Test
-    fun `jvm floor raycaster matches expected hits, misses, and edge cases`() {
-        val down = JvmFloorRaycaster.raycastSingle(
-            RayInput(2.5, 10.0, -3.25, 0f, -1f, 0f, 20f, rayId = 1),
-        )
-        assertTrue(down.hit)
-        assertEquals(BlockFace.UP, down.face)
-        assertTrue(abs(down.distance - 10f) < 1e-4f)
-        assertEquals(2, down.blockX)
-        assertEquals(-1, down.blockY)
-        assertEquals(-4, down.blockZ)
+    fun `jvm multi-AABB scene returns closest targetId, tHit, and face normal`() {
+        assertEquals(512, JvmAabbScene.boxes.size)
 
-        val up = JvmFloorRaycaster.raycastSingle(
-            RayInput(0.0, 5.0, 0.0, 0f, 1f, 0f, 50f, rayId = 2),
+        // Box 16: cx = 0.5, cz = 4.0, x in [0.125, 0.875], y in [0.0, 1.75], z in [3.625, 4.375]
+        val hit = JvmAabbScene.raycastSingle(
+            RayInput(0.5, 0.875, 0.0, 0f, 0f, 1f, 64f, rayId = 7),
         )
-        assertFalse(up.hit)
+        assertTrue(hit.hit)
+        assertEquals(16, hit.blockX)
+        assertEquals(BlockFace.NORTH, hit.face)
+        assertTrue(abs(hit.distance - 3.625f) < 1e-4f)
 
-        val zeroDir = JvmFloorRaycaster.raycastSingle(
-            RayInput(0.0, 5.0, 0.0, 0f, 0f, 0f, 50f, rayId = 3),
+        val miss = JvmAabbScene.raycastSingle(
+            RayInput(0.5, 0.875, 0.0, 0f, 0f, -1f, 64f, rayId = 8),
         )
-        assertFalse(zeroDir.hit)
-
-        val negativeRange = JvmFloorRaycaster.raycastSingle(
-            RayInput(0.0, 5.0, 0.0, 0f, -1f, 0f, -1f, rayId = 4),
-        )
-        assertFalse(negativeRange.hit)
-
-        val insideFloor = JvmFloorRaycaster.raycastSingle(
-            RayInput(1.2, -2.5, 3.7, 0f, 1f, 0f, 10f, rayId = 5),
-        )
-        assertTrue(insideFloor.hit)
-        assertEquals(0f, insideFloor.distance)
-        assertEquals(-3, insideFloor.blockY)
+        assertFalse(miss.hit)
+        assertEquals(-1, miss.blockX)
     }
 
     @Test
-    fun `jvm baseline and rust kernel agree on identical benchmark batch`() {
+    fun `multi-AABB raycast hits match exactly between Kotlin baseline and Rust Rayon kernel`() {
         val resolved = NativeLibraryLoader.resolveAndExtract(version = "1.0.0")
-        assumeTrue(resolved != null, "Skipping JVM-vs-Rust parity benchmark test (no native library).")
+        assumeTrue(resolved != null, "Skipping multi-AABB parity test (no native library).")
 
-        val config = BenchmarkConfig(raysPerTick = 256, ticks = 2)
-        val batches = (0 until config.ticks).map { RaycastBenchmarkRunner.buildRayBatch(config.raysPerTick, it) }
-        val jvmStats = RaycastBenchmarkRunner.runJvmBaseline(config, batches)
+        val batch = RaycastBenchmarkRunner.buildRayBatch(raysPerTick = 512, tickIndex = 1)
+        val jvmHits = JvmAabbScene.raycastBatch(batch)
 
         val runtime = ChromolyRuntime(ChromolyNative.load(resolved!!.path))
         runtime.start()
         try {
-            val rustStats = RaycastBenchmarkRunner.runRustBenchmark(config, batches, RaycastService(runtime))
-            assertEquals(jvmStats.hits, rustStats.hits)
-            assertEquals(jvmStats.misses, rustStats.misses)
-            assertEquals(config.raysPerTick.toLong() * config.ticks, rustStats.hits + rustStats.misses)
+            val service = RaycastService(runtime)
+            val future = service.submitBatch(batch, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (!future.isDone && System.currentTimeMillis() < deadline) {
+                runtime.drainCompletions()
+                Thread.onSpinWait()
+            }
+            assertTrue(future.isDone, "Timed out waiting for Rust multi-AABB batch completion")
+
+            val rustHits = future.get()
+            assertEquals(jvmHits.size, rustHits.size)
+            var hitCount = 0
+            var missCount = 0
+            for (i in jvmHits.indices) {
+                val j = jvmHits[i]
+                val r = rustHits[i]
+                assertEquals(j.rayId, r.rayId, "rayId mismatch at index $i")
+                assertEquals(j.hit, r.hit, "hit flag mismatch at index $i")
+                assertEquals(j.blockX, r.blockX, "targetId mismatch at index $i")
+                assertEquals(j.face, r.face, "hit normal/face mismatch at index $i")
+                assertTrue(
+                    abs(j.distance - r.distance) < 1e-4f,
+                    "tHit mismatch at index $i: jvm=${j.distance}, rust=${r.distance}",
+                )
+                if (j.hit) hitCount++ else missCount++
+            }
+            assertTrue(hitCount > 0, "Expected non-zero AABB hits in benchmark batch")
+            assertTrue(missCount > 0, "Expected non-zero AABB misses in benchmark batch")
         } finally {
             assertTrue(runtime.shutdown(2_000L))
             NativeLibraryLoader.cleanup(resolved)
