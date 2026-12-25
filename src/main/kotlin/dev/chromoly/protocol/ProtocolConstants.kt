@@ -48,7 +48,7 @@ object ProtocolConstants {
     const val RING_META_MASK_OFFSET: Long = 12L
 
     // Default ring and slab sizes (32 partitions x 512 KiB = 16 MiB -> up to 5,461 rays per single batch)
-    const val DEFAULT_RING_CAPACITY: Int = 1024
+    const val DEFAULT_RING_CAPACITY: Int = 4096
     const val DEFAULT_SLAB_BYTES: Long = 16L * 1024L * 1024L // 16 MiB
     const val DEFAULT_MAX_IN_FLIGHT: Int = 32
     const val DEFAULT_SHUTDOWN_TIMEOUT_MS: Long = 2_000L

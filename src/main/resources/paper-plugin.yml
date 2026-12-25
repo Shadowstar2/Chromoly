@@ -6,6 +6,19 @@ description: Off-heap Rust-backed SPSC compute bridge for Paper 1.21+
 authors:
   - Shadowstar2
 permissions:
-  chromoly.admin:
-    description: Allows running Chromoly status and raycast benchmark commands.
+  chromoly.*:
+    description: Grants access to all Chromoly administrative commands.
+    default: op
+    children:
+      chromoly.status: true
+      chromoly.bench: true
+      chromoly.reload: true
+  chromoly.status:
+    description: Allows viewing Chromoly runtime status.
+    default: op
+  chromoly.bench:
+    description: Allows running the Chromoly raycast benchmark.
+    default: op
+  chromoly.reload:
+    description: Allows reloading hot-reloadable Chromoly config settings.
     default: op

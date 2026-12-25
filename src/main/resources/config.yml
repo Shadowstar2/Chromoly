@@ -1,0 +1,53 @@
+# Chromoly v1.0.0 Configuration
+# ---------------------------------------------------------------------------
+# WARNING: Changes under `runtime` allocate process-wide off-heap memory and
+# control native worker teardown. They REQUIRE a full server restart (Chromoly
+# will NOT hot-swap chromoly_core.dll or resize the shared Arena live).
+# Changes under `benchmark` and `diagnostics` apply live via /chromoly reload.
+# ---------------------------------------------------------------------------
+
+runtime:
+  # Off-heap payload slab size in MiB (range: 1..1024).
+  # WARNING: Setting this too high can exhaust system RAM outside JVM -Xmx.
+  # Setting it too low shrinks per-batch capacity and can cause extra chunking
+  # or slab exhaustion under heavy load. Requires restart.
+  slab-size-mb: 16
+
+  # SPSC command/completion ring capacity in slots (MUST be a power of two:
+  # e.g., 256, 512, 1024, 2048, 4096, 8192).
+  # WARNING: Non-power-of-two or extreme values will break startup validation
+  # or waste pinned off-heap memory. Requires restart.
+  ring-capacity: 4096
+
+  # Maximum time (ms) to wait for MSG_SHUTDOWN_ACK and worker join on disable.
+  # WARNING: Setting this too low risks incomplete native teardown; Chromoly
+  # refuses to close the shared Arena if join times out, leaving memory pinned
+  # until process exit. Requires restart.
+  worker-shutdown-timeout-ms: 2000
+
+benchmark:
+  # Default ray count per simulated tick for `/chromoly bench`.
+  # WARNING: Very high values run synchronously during the benchmark command
+  # and can stall the main thread / cause TPS drops or watchdog timeouts.
+  default-rays-per-tick: 4096
+
+  # Default tick count for `/chromoly bench`.
+  # WARNING: Large tick counts multiply total command runtime and can freeze
+  # the main thread if combined with high rays-per-tick.
+  default-ticks: 100
+
+  # Default entity hitbox AABB scene size used by the benchmark.
+  # Note: Chromoly v1.0.0's compiled Rust static scene uses 512 AABBs; changing
+  # this away from 512 logs an amber notice during `/chromoly bench`.
+  default-aabb-count: 512
+
+  # Run System.gc() before each benchmark phase to reduce mid-run GC skew on
+  # heap delta and allocation rate estimates.
+  gc-before-phase: true
+
+diagnostics:
+  # Log an amber startup tip if `--enable-native-access=ALL-UNNAMED` is not active.
+  warn-missing-native-access: true
+
+  # MiniMessage prefix shown on Chromoly command cards.
+  prefix: "<dark_gray>[</dark_gray><aqua>◆</aqua><dark_gray>]</dark_gray>"
