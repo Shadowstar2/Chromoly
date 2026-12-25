@@ -13,6 +13,10 @@ import java.util.concurrent.CompletableFuture
 class RaycastService(
     private val runtime: ChromolyRuntime,
 ) {
+    /** Maximum number of [RayInput] structs that fit in a single slab partition. */
+    fun maxRaysPerBatch(): Int =
+        runtime.slab.maxInputBytesPerBatch / ProtocolConstants.RAY_INPUT_SIZE.toInt()
+
     /**
      * Submits a batch of [rays] for parallel Rayon execution in `rust-core`.
      *

@@ -1,10 +1,13 @@
 package dev.chromoly
 
+import dev.chromoly.commands.ChromolyCommand
 import dev.chromoly.compute.ChromolyRuntime
 import dev.chromoly.compute.RaycastService
 import dev.chromoly.ffi.ChromolyNative
+import dev.chromoly.ffi.NativeAccessCheck
 import dev.chromoly.ffi.NativeLibraryLoader
 import dev.chromoly.protocol.ProtocolConstants
+import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
 import org.bukkit.event.world.WorldUnloadEvent
@@ -14,8 +17,9 @@ import org.bukkit.scheduler.BukkitTask
 /**
  * Chromoly v1.0.0 Paper 1.21+ entrypoint (single-JAR drop-in plugin).
  *
- * Extracts the embedded `natives/<os>-<arch>/<library>` Rust cdylib with SHA-256 verification
- * and loads it via FFM `SymbolLookup.libraryLookup`.
+ * Checks JVM native access (`--enable-native-access=ALL-UNNAMED`), extracts the embedded
+ * `natives/<os>-<arch>/<library>` Rust cdylib with SHA-256 verification, loads it via FFM
+ * `SymbolLookup.libraryLookup`, and registers `/chromoly` (`chromoly.admin`).
  *
  * Runs strictly on Paper's main tick thread (no Folia region-routing abstractions):
  * - Single producer on `cmdRing`, single consumer on `cplRing` drained once per tick.
@@ -34,6 +38,27 @@ class ChromolyPlugin : JavaPlugin(), Listener {
 
     override fun onEnable() {
         val version = pluginMeta.version
+
+        // Register /chromoly Brigadier command tree (permission: chromoly.admin).
+        lifecycleManager.registerEventHandler(LifecycleEvents.COMMANDS) { event ->
+            val command = ChromolyCommand(
+                runtimeProvider = { runtime },
+                raycastProvider = { raycastService },
+                logger = logger,
+            )
+            event.registrar().register(
+                command.buildLiteral(),
+                "Inspect Chromoly status or benchmark JVM vs Rust/Rayon raycasting.",
+                listOf("cml"),
+            )
+        }
+
+        if (!NativeAccessCheck.isEnabled(ChromolyPlugin::class.java)) {
+            logger.warning(
+                "Tip: native access is not enabled for ALL-UNNAMED; start Paper with ${NativeAccessCheck.REQUIRED_FLAG} (or set JDK_JAVA_OPTIONS) to silence FFM warnings.",
+            )
+        }
+
         val expectedResource = NativeLibraryLoader.embeddedResourcePath()
         val resolved = try {
             NativeLibraryLoader.resolveAndExtract(
@@ -51,7 +76,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
                 "Native library '$expectedResource' is not bundled in this JAR and no fallback was found. " +
                     "Rebuild with `gradle build` or pass -D${NativeLibraryLoader.SYSTEM_PROPERTY_PATH}=/path/to/" +
                     "${NativeLibraryLoader.platformLibraryFileName()}. " +
-                    "Remember to launch Paper with --enable-native-access=ALL-UNNAMED.",
+                    "Remember to launch Paper with ${NativeAccessCheck.REQUIRED_FLAG}.",
             )
             return
         }
