@@ -12,6 +12,7 @@ object ProtocolConstants {
 
     // Message types
     const val MSG_BATCH_RAYCAST: Short = 1
+    const val MSG_BATCH_RAYCAST_ENTITIES: Short = 2
     const val MSG_RESULT: Short = 100
     const val MSG_SHUTDOWN_ACK: Short = 254
     const val MSG_SHUTDOWN: Short = 255
@@ -39,6 +40,7 @@ object ProtocolConstants {
     const val SLOT_SIZE: Long = 64L
     const val RAY_INPUT_SIZE: Long = 48L
     const val RAY_HIT_SIZE: Long = 48L
+    const val ENTITY_AABB_SIZE: Long = 56L
 
     // RingHeader metadata field offsets
     const val RING_META_MAGIC_OFFSET: Long = 0L

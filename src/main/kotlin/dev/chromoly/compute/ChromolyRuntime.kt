@@ -105,6 +105,7 @@ class ChromolyRuntime(
         itemCount: Int,
         inputBytes: Int,
         outputBytes: Int,
+        reserved: Int = 0,
         writer: (MemorySegment, Long) -> Unit,
         decoder: (MemorySegment, Long, Int) -> List<RayHit>,
     ): CompletableFuture<List<RayHit>> {
@@ -145,7 +146,7 @@ class ChromolyRuntime(
             status = ProtocolConstants.STATUS_OK,
             outSlabOffset = allocation.outOffset,
             outCapacity = outputBytes,
-            reserved = 0,
+            reserved = reserved,
         )
 
         pending[correlationId] = PendingJob(epoch, allocation, future, decoder)

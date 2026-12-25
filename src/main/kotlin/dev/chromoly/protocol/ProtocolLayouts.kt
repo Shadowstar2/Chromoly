@@ -71,6 +71,21 @@ object ProtocolLayouts {
         LE_BYTE.withName("reserved"),
     ).withName("RayHit")
 
+    /** 56-byte flat moving-entity AABB snapshot matching Rust `EntityAabb`. */
+    val ENTITY_AABB: StructLayout = MemoryLayout.structLayout(
+        LE_DOUBLE.withName("min_x"),
+        LE_DOUBLE.withName("min_y"),
+        LE_DOUBLE.withName("min_z"),
+        LE_DOUBLE.withName("max_x"),
+        LE_DOUBLE.withName("max_y"),
+        LE_DOUBLE.withName("max_z"),
+        LE_INT.withName("target_id"),
+        LE_BYTE.withName("active"),
+        LE_BYTE.withName("reserved0"),
+        LE_BYTE.withName("reserved1"),
+        LE_BYTE.withName("reserved2"),
+    ).withName("EntityAabb")
+
     // FrameHeader field offsets
     val HEADER_MAGIC_OFFSET: Long = FRAME_HEADER.byteOffset(PathElement.groupElement("magic"))
     val HEADER_VERSION_OFFSET: Long = FRAME_HEADER.byteOffset(PathElement.groupElement("version"))
@@ -112,6 +127,16 @@ object ProtocolLayouts {
     val RAY_HIT_FLAG: Long = RAY_HIT.byteOffset(PathElement.groupElement("hit"))
     val RAY_HIT_RESERVED: Long = RAY_HIT.byteOffset(PathElement.groupElement("reserved"))
 
+    // EntityAabb field offsets
+    val ENTITY_MIN_X: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("min_x"))
+    val ENTITY_MIN_Y: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("min_y"))
+    val ENTITY_MIN_Z: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("min_z"))
+    val ENTITY_MAX_X: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("max_x"))
+    val ENTITY_MAX_Y: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("max_y"))
+    val ENTITY_MAX_Z: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("max_z"))
+    val ENTITY_TARGET_ID: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("target_id"))
+    val ENTITY_ACTIVE: Long = ENTITY_AABB.byteOffset(PathElement.groupElement("active"))
+
     /**
      * VarHandle for atomic little-endian `long` access on a [MemorySegment] at coordinate
      * `(segment: MemorySegment, offset: Long)`.
@@ -150,6 +175,9 @@ object ProtocolLayouts {
         }
         check(RAY_HIT.byteSize() == ProtocolConstants.RAY_HIT_SIZE) {
             "RayHit byte size mismatch: ${RAY_HIT.byteSize()}"
+        }
+        check(ENTITY_AABB.byteSize() == ProtocolConstants.ENTITY_AABB_SIZE) {
+            "EntityAabb byte size mismatch: ${ENTITY_AABB.byteSize()}"
         }
         check(ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN) {
             "Chromoly protocol requires a little-endian host."
