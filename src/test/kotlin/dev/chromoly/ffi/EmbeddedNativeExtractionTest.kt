@@ -36,6 +36,22 @@ class EmbeddedNativeExtractionTest {
     }
 
     @Test
+    fun `missing embedded binary for unsupported platform returns null cleanly`(@TempDir tempDir: Path) {
+        val resolved = NativeLibraryLoader.resolveAndExtract(
+            pluginDataDir = tempDir,
+            version = "1.0.0",
+            classLoader = javaClass.classLoader,
+            osName = "FreeBSD",
+            osArch = "riscv64",
+        )
+        assertEquals(null, resolved)
+        assertEquals(
+            "freebsd-riscv64",
+            NativeLibraryLoader.platformClassifier(osName = "FreeBSD", osArch = "riscv64"),
+        )
+    }
+
+    @Test
     fun `extractVerified writes SHA-256 named binary, reuses valid copy, repairs corruption, and prunes stale files`(
         @TempDir tempDir: Path,
     ) {
