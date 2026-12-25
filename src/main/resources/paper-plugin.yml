@@ -1,0 +1,7 @@
+name: Chromoly
+version: '${version}'
+main: dev.chromoly.ChromolyPlugin
+api-version: "1.21"
+description: Off-heap Rust-backed SPSC compute bridge for Paper 1.21+
+authors:
+  - Shadowstar2
