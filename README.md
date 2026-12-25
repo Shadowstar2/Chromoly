@@ -142,12 +142,12 @@ gradle test "-Dchromoly.native.path=C:\path\to\chromoly_core.dll"
 
 ## Commands & Permissions
 
-Registered via Paper 1.21+ **Brigadier** (`LifecycleEvents.COMMANDS`) and gated by `chromoly.admin` (`default: op` in `paper-plugin.yml`):
+Registered via Paper 1.21+ **Brigadier** (`LifecycleEvents.COMMANDS`) and gated by `chromoly.admin` (`default: op` in `paper-plugin.yml`). Output uses clean **Adventure/MiniMessage** colors (soft cyan headers, muted slate labels, mint/emerald for Chromoly wins, warm amber for warnings/timeouts, crisp white values):
 
 - `/chromoly status` (alias `/cml status`) — shows active `epoch_gen`, completed/pending/dropped counts, free slab slots, and native-access status.
-- `/chromoly bench [raysPerTick] [ticks]` — runs two back-to-back benchmarks on identical ray batches (defaults: `4096` rays/tick, `100` ticks) and prints a summary to both the sender and server console:
-  1. **JVM Baseline:** pure Kotlin main-thread ray-vs-floor (`y < 0`) math, avg & p99 tick duration (ms), and JVM heap delta.
-  2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` into `chromoly_core`, avg & p99 round-trip tick duration (ms), and JVM heap delta.
+- `/chromoly bench [raysPerTick] [ticks]` — runs two back-to-back **multi-AABB entity hitbox benchmarks** (512 deterministic 3D AABBs per ray using slab intersection for closest `targetId`, `tHit`, and face normal; defaults: `4096` rays/tick, `100` ticks) and prints a summary to both the sender and server console:
+  1. **JVM Baseline:** pure Kotlin main-thread 512-AABB slab intersection, avg & p99 tick duration (ms and `% of 50 ms` Paper tick budget), net heap delta, and allocation rate (`MB/tick` and `MB/s`).
+  2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` (`FLAG_SCENE_MULTI_AABB`) into `chromoly_core`, avg & p99 round-trip tick duration (ms and `% of 50 ms` budget), net heap delta, and allocation rate (`MB/tick` and `MB/s`).
 
 Both `jar` and `shadowJar` also include `Enable-Native-Access: ALL-UNNAMED` in `META-INF/MANIFEST.MF`, and `ChromolyPlugin.onEnable()` logs a one-line diagnostic tip if native access is not enabled for `ALL-UNNAMED`.
 
