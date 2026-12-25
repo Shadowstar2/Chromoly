@@ -1,0 +1,957 @@
+//! Chromoly v1.0.0 native core.
+//!
+//! Provides a lock-free SPSC ring protocol backed by a JVM-owned `Arena.ofShared()`
+//! region and a Rayon-parallelized batched raycast kernel.
+
+use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
+use std::mem::{align_of, offset_of, size_of};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("Chromoly binary protocol requires a little-endian target.");
+
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
+
+pub const MAGIC: u32 = 0x434D_4C59; // "CMLY"
+pub const PROTOCOL_VERSION: u16 = 1;
+
+pub const MSG_BATCH_RAYCAST: u16 = 1;
+pub const MSG_RESULT: u16 = 100;
+pub const MSG_SHUTDOWN_ACK: u16 = 254;
+pub const MSG_SHUTDOWN: u16 = 255;
+
+pub const STATUS_OK: u32 = 0;
+pub const STATUS_INVALID_HEADER: u32 = 1;
+pub const STATUS_UNKNOWN_MSG_TYPE: u32 = 2;
+pub const STATUS_SLAB_OUT_OF_BOUNDS: u32 = 3;
+pub const STATUS_BAD_ALIGNMENT: u32 = 4;
+pub const STATUS_OUTPUT_TOO_SMALL: u32 = 5;
+
+pub const FACE_NONE: u16 = 0;
+pub const FACE_UP: u16 = 1;
+pub const FACE_DOWN: u16 = 2;
+pub const FACE_NORTH: u16 = 3;
+pub const FACE_SOUTH: u16 = 4;
+pub const FACE_EAST: u16 = 5;
+pub const FACE_WEST: u16 = 6;
+
+pub const CACHE_LINE_SIZE: usize = 64;
+pub const RING_HEADER_SIZE: usize = 256;
+pub const RING_HEAD_OFFSET: usize = 64;
+pub const RING_TAIL_OFFSET: usize = 128;
+
+pub const HEADER_SIZE: usize = 32;
+pub const SLOT_SIZE: usize = 64;
+pub const RAY_INPUT_SIZE: usize = 48;
+pub const RAY_HIT_SIZE: usize = 48;
+
+// ---------------------------------------------------------------------------
+// Wire-format structs (zero implicit padding, little-endian #[repr(C)])
+// ---------------------------------------------------------------------------
+
+/// 32-byte protocol frame header placed at the start of every ring slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct FrameHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub msg_type: u16,
+    pub flags: u32,
+    pub payload_len: u32,
+    pub correlation_id: u64,
+    pub epoch_gen: u64,
+}
+
+/// 64-byte cache-line-sized ring slot containing a `FrameHeader` plus slab descriptors.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct RingSlot {
+    pub header: FrameHeader,
+    pub slab_offset: u64,
+    pub item_count: u32,
+    pub status: u32,
+    pub out_slab_offset: u64,
+    pub out_capacity: u32,
+    pub reserved: u32,
+}
+
+/// Flat raycast input written by the JVM into the shared off-heap payload slab.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct RayInput {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub origin_z: f64,
+    pub dir_x: f32,
+    pub dir_y: f32,
+    pub dir_z: f32,
+    pub max_distance: f32,
+    pub ray_id: u32,
+    pub mask: u32,
+}
+
+/// Flat raycast result written by Rust into the shared off-heap payload slab.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct RayHit {
+    pub hit_x: f64,
+    pub hit_y: f64,
+    pub hit_z: f64,
+    pub distance: f32,
+    pub ray_id: u32,
+    pub block_x: i32,
+    pub block_y: i32,
+    pub block_z: i32,
+    pub face: u16,
+    pub hit: u8,
+    pub reserved: u8,
+}
+
+// Compile-time layout assertions to guard Kotlin/Rust ABI parity.
+const _: () = {
+    assert!(size_of::<FrameHeader>() == HEADER_SIZE);
+    assert!(align_of::<FrameHeader>() == 8);
+    assert!(offset_of!(FrameHeader, magic) == 0);
+    assert!(offset_of!(FrameHeader, version) == 4);
+    assert!(offset_of!(FrameHeader, msg_type) == 6);
+    assert!(offset_of!(FrameHeader, flags) == 8);
+    assert!(offset_of!(FrameHeader, payload_len) == 12);
+    assert!(offset_of!(FrameHeader, correlation_id) == 16);
+    assert!(offset_of!(FrameHeader, epoch_gen) == 24);
+
+    assert!(size_of::<RingSlot>() == SLOT_SIZE);
+    assert!(align_of::<RingSlot>() == 8);
+    assert!(offset_of!(RingSlot, header) == 0);
+    assert!(offset_of!(RingSlot, slab_offset) == 32);
+    assert!(offset_of!(RingSlot, item_count) == 40);
+    assert!(offset_of!(RingSlot, status) == 44);
+    assert!(offset_of!(RingSlot, out_slab_offset) == 48);
+    assert!(offset_of!(RingSlot, out_capacity) == 56);
+    assert!(offset_of!(RingSlot, reserved) == 60);
+
+    assert!(size_of::<RayInput>() == RAY_INPUT_SIZE);
+    assert!(align_of::<RayInput>() == 8);
+    assert!(offset_of!(RayInput, origin_x) == 0);
+    assert!(offset_of!(RayInput, origin_y) == 8);
+    assert!(offset_of!(RayInput, origin_z) == 16);
+    assert!(offset_of!(RayInput, dir_x) == 24);
+    assert!(offset_of!(RayInput, dir_y) == 28);
+    assert!(offset_of!(RayInput, dir_z) == 32);
+    assert!(offset_of!(RayInput, max_distance) == 36);
+    assert!(offset_of!(RayInput, ray_id) == 40);
+    assert!(offset_of!(RayInput, mask) == 44);
+
+    assert!(size_of::<RayHit>() == RAY_HIT_SIZE);
+    assert!(align_of::<RayHit>() == 8);
+    assert!(offset_of!(RayHit, hit_x) == 0);
+    assert!(offset_of!(RayHit, hit_y) == 8);
+    assert!(offset_of!(RayHit, hit_z) == 16);
+    assert!(offset_of!(RayHit, distance) == 24);
+    assert!(offset_of!(RayHit, ray_id) == 28);
+    assert!(offset_of!(RayHit, block_x) == 32);
+    assert!(offset_of!(RayHit, block_y) == 36);
+    assert!(offset_of!(RayHit, block_z) == 40);
+    assert!(offset_of!(RayHit, face) == 44);
+    assert!(offset_of!(RayHit, hit) == 46);
+    assert!(offset_of!(RayHit, reserved) == 47);
+
+    // Ensure head and tail occupy separate 64-byte cache lines.
+    assert!(RING_HEAD_OFFSET == CACHE_LINE_SIZE);
+    assert!(RING_TAIL_OFFSET == CACHE_LINE_SIZE * 2);
+    assert!(RING_HEADER_SIZE == CACHE_LINE_SIZE * 4);
+};
+
+// ---------------------------------------------------------------------------
+// SPSC ring view over shared off-heap memory
+// ---------------------------------------------------------------------------
+
+/// Non-owning view over an off-heap SPSC ring region with 64-byte padded head/tail.
+///
+/// Layout:
+/// - `[0..64)`: immutable metadata (`magic`, `version`, `slot_size`, `capacity`, `mask`)
+/// - `[64..128)`: producer `head: AtomicU64` (offset 64)
+/// - `[128..192)`: consumer `tail: AtomicU64` (offset 128)
+/// - `[192..256)`: reserved
+/// - `[256..)`: `capacity` contiguous 64-byte `RingSlot`s
+struct SpscRingView {
+    base: *mut u8,
+    capacity: u64,
+    mask: u64,
+}
+
+// SAFETY: Enforced by the SPSC protocol—only one producer touches `head` and
+// written slots, and only one consumer touches `tail` and consumed slots. The
+// underlying `Arena.ofShared()` memory remains valid until `chromoly_join` returns 0.
+unsafe impl Send for SpscRingView {}
+
+impl SpscRingView {
+    /// Validates alignment, header metadata, capacity (power of two), and backing byte length.
+    ///
+    /// # Safety
+    /// `base` must point to at least `len` bytes of live, writable shared memory
+    /// that stays alive for the lifetime of this view.
+    unsafe fn from_raw(base: *mut u8, len: usize) -> Option<Self> {
+        if base.is_null() || len < RING_HEADER_SIZE {
+            return None;
+        }
+        if (base as usize) % CACHE_LINE_SIZE != 0 {
+            return None;
+        }
+
+        let magic = ptr::read_unaligned(base.add(0) as *const u32);
+        let version = ptr::read_unaligned(base.add(4) as *const u16);
+        let slot_size = ptr::read_unaligned(base.add(6) as *const u16) as usize;
+        let capacity = ptr::read_unaligned(base.add(8) as *const u32) as usize;
+        let mask = ptr::read_unaligned(base.add(12) as *const u32) as usize;
+
+        if magic != MAGIC || version != PROTOCOL_VERSION || slot_size != SLOT_SIZE {
+            return None;
+        }
+        if capacity == 0 || !capacity.is_power_of_two() || mask != capacity - 1 {
+            return None;
+        }
+
+        let required = RING_HEADER_SIZE.checked_add(capacity.checked_mul(SLOT_SIZE)?)?;
+        if len < required {
+            return None;
+        }
+
+        Some(Self {
+            base,
+            capacity: capacity as u64,
+            mask: mask as u64,
+        })
+    }
+
+    #[inline]
+    fn head_atomic(&self) -> &AtomicU64 {
+        // SAFETY: `from_raw` verified 64-byte base alignment and length >= RING_HEADER_SIZE.
+        // `RING_HEAD_OFFSET` (64) is 8-byte aligned and within the header.
+        unsafe { AtomicU64::from_ptr(self.base.add(RING_HEAD_OFFSET) as *mut u64) }
+    }
+
+    #[inline]
+    fn tail_atomic(&self) -> &AtomicU64 {
+        // SAFETY: `from_raw` verified 64-byte base alignment and length >= RING_HEADER_SIZE.
+        // `RING_TAIL_OFFSET` (128) is 8-byte aligned and within the header.
+        unsafe { AtomicU64::from_ptr(self.base.add(RING_TAIL_OFFSET) as *mut u64) }
+    }
+
+    #[inline]
+    fn slot_ptr(&self, index: u64) -> *mut RingSlot {
+        let idx = (index & self.mask) as usize;
+        // SAFETY: `idx < capacity` and `from_raw` verified total byte length.
+        unsafe {
+            self.base
+                .add(RING_HEADER_SIZE + idx * SLOT_SIZE) as *mut RingSlot
+        }
+    }
+
+    /// Attempts to push a slot (producer side only). Returns `false` if the ring is full.
+    #[inline]
+    fn try_push(&self, slot: &RingSlot) -> bool {
+        let head = self.head_atomic().load(Ordering::Relaxed);
+        let tail = self.tail_atomic().load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.capacity {
+            return false;
+        }
+        // SAFETY: Exclusive write to slot at `head` while consumer only reads indices < `head`.
+        unsafe {
+            ptr::write(self.slot_ptr(head), *slot);
+        }
+        self.head_atomic()
+            .store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Attempts to pop a slot (consumer side only). Returns `None` if the ring is empty.
+    #[inline]
+    fn try_pop(&self) -> Option<RingSlot> {
+        let tail = self.tail_atomic().load(Ordering::Relaxed);
+        let head = self.head_atomic().load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        // SAFETY: Producer has released slot at `tail` before incrementing `head`.
+        let slot = unsafe { ptr::read(self.slot_ptr(tail)) };
+        self.tail_atomic()
+            .store(tail.wrapping_add(1), Ordering::Release);
+        Some(slot)
+    }
+
+    /// Pushes a slot, yielding until space becomes available.
+    fn push_blocking(&self, slot: &RingSlot) {
+        let mut spins = 0u32;
+        while !self.try_push(slot) {
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Non-owning view over the shared off-heap payload slab.
+struct SlabView {
+    base: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Each in-flight command owns disjoint input/output byte ranges in the slab.
+unsafe impl Send for SlabView {}
+
+// ---------------------------------------------------------------------------
+// Rayon batch raycasting kernel
+// ---------------------------------------------------------------------------
+
+/// Executes a single ray against the deterministic v1.0.0 baseline floor voxel plane (`y < 0`).
+///
+/// Rays pointing downward intersect `y = 0.0` with exact hit position, distance, block
+/// coordinates `(floor(x), -1, floor(z))`, and `FACE_UP`. Degenerate, upward, horizontal,
+/// or out-of-range rays return a miss.
+#[inline]
+pub fn raycast_single(input: &RayInput) -> RayHit {
+    let miss = RayHit {
+        hit_x: 0.0,
+        hit_y: 0.0,
+        hit_z: 0.0,
+        distance: 0.0,
+        ray_id: input.ray_id,
+        block_x: 0,
+        block_y: 0,
+        block_z: 0,
+        face: FACE_NONE,
+        hit: 0,
+        reserved: 0,
+    };
+
+    if !input.max_distance.is_finite() || input.max_distance <= 0.0 {
+        return miss;
+    }
+
+    let dx = input.dir_x as f64;
+    let dy = input.dir_y as f64;
+    let dz = input.dir_z as f64;
+    let len_sq = dx * dx + dy * dy + dz * dz;
+    if !len_sq.is_finite() || len_sq <= f64::EPSILON {
+        return miss;
+    }
+
+    let inv_len = 1.0 / len_sq.sqrt();
+    let ndx = dx * inv_len;
+    let ndy = dy * inv_len;
+    let ndz = dz * inv_len;
+
+    if !input.origin_x.is_finite() || !input.origin_y.is_finite() || !input.origin_z.is_finite() {
+        return miss;
+    }
+
+    // Starting inside the solid floor (y < 0.0): immediate hit at origin.
+    if input.origin_y < 0.0 {
+        return RayHit {
+            hit_x: input.origin_x,
+            hit_y: input.origin_y,
+            hit_z: input.origin_z,
+            distance: 0.0,
+            ray_id: input.ray_id,
+            block_x: input.origin_x.floor() as i32,
+            block_y: input.origin_y.floor() as i32,
+            block_z: input.origin_z.floor() as i32,
+            face: FACE_UP,
+            hit: 1,
+            reserved: 0,
+        };
+    }
+
+    // Ray must travel downward to intersect y = 0.0.
+    if ndy >= 0.0 {
+        return miss;
+    }
+
+    let t = -input.origin_y / ndy;
+    if !t.is_finite() || t < 0.0 || t > input.max_distance as f64 {
+        return miss;
+    }
+
+    let hx = input.origin_x + ndx * t;
+    let hy = 0.0;
+    let hz = input.origin_z + ndz * t;
+
+    RayHit {
+        hit_x: hx,
+        hit_y: hy,
+        hit_z: hz,
+        distance: t as f32,
+        ray_id: input.ray_id,
+        block_x: hx.floor() as i32,
+        block_y: -1,
+        block_z: hz.floor() as i32,
+        face: FACE_UP,
+        hit: 1,
+        reserved: 0,
+    }
+}
+
+/// Processes a batch of `RayInput` values in parallel with Rayon into `output`.
+pub fn raycast_batch(inputs: &[RayInput], outputs: &mut [RayHit]) {
+    inputs
+        .par_iter()
+        .zip(outputs.par_iter_mut())
+        .for_each(|(input, out)| {
+            *out = raycast_single(input);
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Worker loop & runtime lifecycle
+// ---------------------------------------------------------------------------
+
+struct ExitState {
+    done: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl ExitState {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn mark_done(&self) {
+        if let Ok(mut guard) = self.done.lock() {
+            *guard = true;
+            self.cond.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.done.lock() else {
+            return false;
+        };
+        while !*guard {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline - now;
+            let (next, _) = match self.cond.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return false,
+            };
+            guard = next;
+        }
+        true
+    }
+}
+
+pub struct ChromolyRuntime {
+    stop_hint: Arc<AtomicBool>,
+    exit_state: Arc<ExitState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+fn build_result_slot(req: &RingSlot, msg_type: u16, status: u32, payload_len: u32, item_count: u32) -> RingSlot {
+    RingSlot {
+        header: FrameHeader {
+            magic: MAGIC,
+            version: PROTOCOL_VERSION,
+            msg_type,
+            flags: 0,
+            payload_len,
+            correlation_id: req.header.correlation_id,
+            epoch_gen: req.header.epoch_gen,
+        },
+        slab_offset: req.out_slab_offset,
+        item_count,
+        status,
+        out_slab_offset: 0,
+        out_capacity: 0,
+        reserved: 0,
+    }
+}
+
+fn handle_batch_raycast(req: &RingSlot, slab: &SlabView) -> RingSlot {
+    let count = req.item_count as usize;
+    let expected_in_bytes = match count.checked_mul(RAY_INPUT_SIZE) {
+        Some(v) => v,
+        None => return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0),
+    };
+    let expected_out_bytes = match count.checked_mul(RAY_HIT_SIZE) {
+        Some(v) => v,
+        None => return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0),
+    };
+
+    if req.header.payload_len as usize != expected_in_bytes {
+        return build_result_slot(req, MSG_RESULT, STATUS_INVALID_HEADER, 0, 0);
+    }
+    if (req.out_capacity as usize) < expected_out_bytes {
+        return build_result_slot(req, MSG_RESULT, STATUS_OUTPUT_TOO_SMALL, 0, 0);
+    }
+
+    let in_off = req.slab_offset as usize;
+    let out_off = req.out_slab_offset as usize;
+
+    let Some(in_end) = in_off.checked_add(expected_in_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    let Some(out_end) = out_off.checked_add(expected_out_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    };
+    if in_end > slab.len || out_end > slab.len {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    }
+    // Reject overlapping input and output slices.
+    if in_off < out_end && out_off < in_end {
+        return build_result_slot(req, MSG_RESULT, STATUS_SLAB_OUT_OF_BOUNDS, 0, 0);
+    }
+    if (in_off % align_of::<RayInput>()) != 0 || (out_off % align_of::<RayHit>()) != 0 {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    }
+
+    if count == 0 {
+        return build_result_slot(req, MSG_RESULT, STATUS_OK, 0, 0);
+    }
+
+    // SAFETY: Ranges are non-overlapping, bounds-checked against `slab.len`, and properly aligned.
+    // The JVM producer does not mutate `in` or read `out` until `MSG_RESULT` is drained.
+    let (in_bytes, out_bytes) = unsafe {
+        (
+            std::slice::from_raw_parts(slab.base.add(in_off), expected_in_bytes),
+            std::slice::from_raw_parts_mut(slab.base.add(out_off), expected_out_bytes),
+        )
+    };
+
+    let Ok(inputs) = bytemuck::try_cast_slice::<u8, RayInput>(in_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    };
+    let Ok(outputs) = bytemuck::try_cast_slice_mut::<u8, RayHit>(out_bytes) else {
+        return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
+    };
+
+    raycast_batch(inputs, outputs);
+
+    build_result_slot(
+        req,
+        MSG_RESULT,
+        STATUS_OK,
+        expected_out_bytes as u32,
+        req.item_count,
+    )
+}
+
+fn worker_loop(cmd_ring: SpscRingView, cpl_ring: SpscRingView, slab: SlabView, exit_state: Arc<ExitState>) {
+    let mut idle_iters = 0u32;
+
+    loop {
+        match cmd_ring.try_pop() {
+            Some(slot) => {
+                idle_iters = 0;
+
+                if slot.header.magic != MAGIC || slot.header.version != PROTOCOL_VERSION {
+                    let err = build_result_slot(&slot, MSG_RESULT, STATUS_INVALID_HEADER, 0, 0);
+                    cpl_ring.push_blocking(&err);
+                    continue;
+                }
+
+                match slot.header.msg_type {
+                    MSG_BATCH_RAYCAST => {
+                        let result = handle_batch_raycast(&slot, &slab);
+                        cpl_ring.push_blocking(&result);
+                    }
+                    MSG_SHUTDOWN => {
+                        let ack = build_result_slot(&slot, MSG_SHUTDOWN_ACK, STATUS_OK, 0, 0);
+                        cpl_ring.push_blocking(&ack);
+                        break;
+                    }
+                    _ => {
+                        let err =
+                            build_result_slot(&slot, MSG_RESULT, STATUS_UNKNOWN_MSG_TYPE, 0, 0);
+                        cpl_ring.push_blocking(&err);
+                    }
+                }
+            }
+            None => {
+                idle_iters = idle_iters.saturating_add(1);
+                if idle_iters < 64 {
+                    std::hint::spin_loop();
+                } else if idle_iters < 256 {
+                    thread::yield_now();
+                } else {
+                    thread::park_timeout(Duration::from_micros(200));
+                }
+            }
+        }
+    }
+
+    exit_state.mark_done();
+}
+
+// ---------------------------------------------------------------------------
+// C ABI exports for Kotlin FFM (`Linker.nativeLinker()`)
+// ---------------------------------------------------------------------------
+
+/// Returns the native ABI protocol version (`1`).
+#[no_mangle]
+pub extern "C" fn chromoly_abi_version() -> u32 {
+    PROTOCOL_VERSION as u32
+}
+
+/// Writes the exact Rust `size_of` values for ABI parity verification at startup.
+/// Returns `0` on success or `-1` if any output pointer is null.
+#[no_mangle]
+pub unsafe extern "C" fn chromoly_struct_sizes(
+    out_header: *mut u32,
+    out_slot: *mut u32,
+    out_ray_input: *mut u32,
+    out_ray_hit: *mut u32,
+) -> i32 {
+    if out_header.is_null()
+        || out_slot.is_null()
+        || out_ray_input.is_null()
+        || out_ray_hit.is_null()
+    {
+        return -1;
+    }
+    ptr::write(out_header, size_of::<FrameHeader>() as u32);
+    ptr::write(out_slot, size_of::<RingSlot>() as u32);
+    ptr::write(out_ray_input, size_of::<RayInput>() as u32);
+    ptr::write(out_ray_hit, size_of::<RayHit>() as u32);
+    0
+}
+
+/// Starts the single Chromoly Rust worker thread attached to the shared FFM memory regions.
+///
+/// Returns an opaque handle to `ChromolyRuntime` on success, or null if validation fails.
+///
+/// # Safety
+/// `cmd_ring`, `cpl_ring`, and `slab` must point to live, 64-byte-aligned off-heap memory
+/// regions backed by a shared `Arena` that stays open until `chromoly_join` returns `0`.
+#[no_mangle]
+pub unsafe extern "C" fn chromoly_start(
+    cmd_ring: *mut u8,
+    cmd_ring_len: usize,
+    cpl_ring: *mut u8,
+    cpl_ring_len: usize,
+    slab: *mut u8,
+    slab_len: usize,
+) -> *mut ChromolyRuntime {
+    if slab.is_null() || (slab as usize) % CACHE_LINE_SIZE != 0 {
+        return ptr::null_mut();
+    }
+
+    let Some(cmd_view) = SpscRingView::from_raw(cmd_ring, cmd_ring_len) else {
+        return ptr::null_mut();
+    };
+    let Some(cpl_view) = SpscRingView::from_raw(cpl_ring, cpl_ring_len) else {
+        return ptr::null_mut();
+    };
+
+    let slab_view = SlabView {
+        base: slab,
+        len: slab_len,
+    };
+
+    let exit_state = Arc::new(ExitState::new());
+    let exit_for_thread = Arc::clone(&exit_state);
+    let stop_hint = Arc::new(AtomicBool::new(false));
+
+    let spawned = thread::Builder::new()
+        .name("chromoly-rust-worker".to_string())
+        .spawn(move || {
+            worker_loop(cmd_view, cpl_view, slab_view, exit_for_thread);
+        });
+
+    let Ok(worker) = spawned else {
+        return ptr::null_mut();
+    };
+
+    Box::into_raw(Box::new(ChromolyRuntime {
+        stop_hint,
+        exit_state,
+        worker: Some(worker),
+    }))
+}
+
+/// Waits up to `timeout_ms` for the worker thread to exit after `MSG_SHUTDOWN`,
+/// joins it, and frees `handle`.
+///
+/// Return codes:
+/// - `0`: worker cleanly exited and joined; `handle` is freed and must not be reused.
+/// - `1`: timed out waiting for worker exit; `handle` remains valid and the Arena MUST NOT be closed yet.
+/// - `-1`: null handle or join panic.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `chromoly_start` (or null).
+#[no_mangle]
+pub unsafe extern "C" fn chromoly_join(handle: *mut ChromolyRuntime, timeout_ms: u64) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+
+    let runtime_ref = &mut *handle;
+    runtime_ref.stop_hint.store(true, Ordering::Release);
+
+    if let Some(worker) = runtime_ref.worker.as_ref() {
+        worker.thread().unpark();
+    }
+
+    if !runtime_ref
+        .exit_state
+        .wait_timeout(Duration::from_millis(timeout_ms))
+    {
+        return 1;
+    }
+
+    let mut runtime = Box::from_raw(handle);
+    match runtime.worker.take() {
+        Some(join_handle) => match join_handle.join() {
+            Ok(()) => 0,
+            Err(_) => -1,
+        },
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(64))]
+    struct AlignedBuf([u8; 4096]);
+
+    fn init_ring_buffer(buf: &mut [u8], capacity: u32) {
+        buf.fill(0);
+        buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        buf[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        buf[6..8].copy_from_slice(&(SLOT_SIZE as u16).to_le_bytes());
+        buf[8..12].copy_from_slice(&capacity.to_le_bytes());
+        buf[12..16].copy_from_slice(&(capacity - 1).to_le_bytes());
+    }
+
+    #[test]
+    fn struct_sizes_and_offsets_match_contract() {
+        assert_eq!(size_of::<FrameHeader>(), 32);
+        assert_eq!(size_of::<RingSlot>(), 64);
+        assert_eq!(size_of::<RayInput>(), 48);
+        assert_eq!(size_of::<RayHit>(), 48);
+        assert_eq!(RING_HEAD_OFFSET, 64);
+        assert_eq!(RING_TAIL_OFFSET, 128);
+    }
+
+    #[test]
+    fn spsc_wrap_around_including_u64_max_boundary() {
+        let mut backing = AlignedBuf([0u8; 4096]);
+        let cap: u32 = 4;
+        init_ring_buffer(&mut backing.0, cap);
+
+        let view = unsafe { SpscRingView::from_raw(backing.0.as_mut_ptr(), backing.0.len()) }
+            .expect("valid ring view");
+
+        // Seed head and tail near u64::MAX to verify wrap-around math.
+        let start = u64::MAX - 2;
+        view.head_atomic().store(start, Ordering::Relaxed);
+        view.tail_atomic().store(start, Ordering::Relaxed);
+
+        for i in 0u64..20 {
+            let slot = RingSlot {
+                header: FrameHeader {
+                    magic: MAGIC,
+                    version: PROTOCOL_VERSION,
+                    msg_type: MSG_BATCH_RAYCAST,
+                    flags: 0,
+                    payload_len: 0,
+                    correlation_id: i,
+                    epoch_gen: 7,
+                },
+                ..Default::default()
+            };
+            assert!(view.try_push(&slot), "push failed at iteration {i}");
+
+            if i >= 2 {
+                let popped = view.try_pop().expect("expected slot");
+                assert_eq!(popped.header.correlation_id, i - 2);
+                assert_eq!(popped.header.epoch_gen, 7);
+            }
+        }
+
+        // Drain the remaining 2 slots.
+        let a = view.try_pop().expect("slot a");
+        let b = view.try_pop().expect("slot b");
+        assert_eq!(a.header.correlation_id, 18);
+        assert_eq!(b.header.correlation_id, 19);
+        assert!(view.try_pop().is_none());
+    }
+
+    #[test]
+    fn raycast_batch_hits_floor_and_rejects_invalid_rays() {
+        let inputs = vec![
+            RayInput {
+                origin_x: 2.5,
+                origin_y: 10.0,
+                origin_z: -3.25,
+                dir_x: 0.0,
+                dir_y: -1.0,
+                dir_z: 0.0,
+                max_distance: 20.0,
+                ray_id: 1,
+                mask: 0,
+            },
+            RayInput {
+                origin_x: 0.0,
+                origin_y: 5.0,
+                origin_z: 0.0,
+                dir_x: 0.0,
+                dir_y: 1.0,
+                dir_z: 0.0,
+                max_distance: 50.0,
+                ray_id: 2,
+                mask: 0,
+            },
+            RayInput {
+                origin_x: 0.0,
+                origin_y: 5.0,
+                origin_z: 0.0,
+                dir_x: 0.0,
+                dir_y: 0.0,
+                dir_z: 0.0,
+                max_distance: 50.0,
+                ray_id: 3,
+                mask: 0,
+            },
+        ];
+
+        let mut hits = vec![RayHit::default(); inputs.len()];
+        raycast_batch(&inputs, &mut hits);
+
+        assert_eq!(hits[0].hit, 1);
+        assert_eq!(hits[0].ray_id, 1);
+        assert_eq!(hits[0].face, FACE_UP);
+        assert!((hits[0].distance - 10.0).abs() < 1e-4);
+        assert_eq!(hits[0].block_x, 2);
+        assert_eq!(hits[0].block_y, -1);
+        assert_eq!(hits[0].block_z, -4);
+
+        assert_eq!(hits[1].hit, 0);
+        assert_eq!(hits[1].ray_id, 2);
+
+        assert_eq!(hits[2].hit, 0);
+        assert_eq!(hits[2].ray_id, 3);
+    }
+
+    #[test]
+    fn worker_processes_batch_and_shuts_down_cleanly() {
+        let mut cmd_buf = AlignedBuf([0u8; 4096]);
+        let mut cpl_buf = AlignedBuf([0u8; 4096]);
+        let mut slab_buf = AlignedBuf([0u8; 4096]);
+        init_ring_buffer(&mut cmd_buf.0, 8);
+        init_ring_buffer(&mut cpl_buf.0, 8);
+
+        let ray = RayInput {
+            origin_x: 1.5,
+            origin_y: 4.0,
+            origin_z: 2.5,
+            dir_x: 0.0,
+            dir_y: -1.0,
+            dir_z: 0.0,
+            max_distance: 10.0,
+            ray_id: 42,
+            mask: 0,
+        };
+        slab_buf.0[0..RAY_INPUT_SIZE].copy_from_slice(bytemuck::bytes_of(&ray));
+
+        let handle = unsafe {
+            chromoly_start(
+                cmd_buf.0.as_mut_ptr(),
+                cmd_buf.0.len(),
+                cpl_buf.0.as_mut_ptr(),
+                cpl_buf.0.len(),
+                slab_buf.0.as_mut_ptr(),
+                slab_buf.0.len(),
+            )
+        };
+        assert!(!handle.is_null());
+
+        let cmd = unsafe { SpscRingView::from_raw(cmd_buf.0.as_mut_ptr(), cmd_buf.0.len()) }.unwrap();
+        let cpl = unsafe { SpscRingView::from_raw(cpl_buf.0.as_mut_ptr(), cpl_buf.0.len()) }.unwrap();
+
+        let batch_slot = RingSlot {
+            header: FrameHeader {
+                magic: MAGIC,
+                version: PROTOCOL_VERSION,
+                msg_type: MSG_BATCH_RAYCAST,
+                flags: 0,
+                payload_len: RAY_INPUT_SIZE as u32,
+                correlation_id: 99,
+                epoch_gen: 3,
+            },
+            slab_offset: 0,
+            item_count: 1,
+            status: STATUS_OK,
+            out_slab_offset: 512,
+            out_capacity: RAY_HIT_SIZE as u32,
+            reserved: 0,
+        };
+        assert!(cmd.try_push(&batch_slot));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(s) = cpl.try_pop() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for MSG_RESULT");
+            thread::yield_now();
+        };
+        assert_eq!(result.header.msg_type, MSG_RESULT);
+        assert_eq!(result.header.correlation_id, 99);
+        assert_eq!(result.header.epoch_gen, 3);
+        assert_eq!(result.status, STATUS_OK);
+
+        let hit: RayHit = *bytemuck::from_bytes(&slab_buf.0[512..512 + RAY_HIT_SIZE]);
+        assert_eq!(hit.hit, 1);
+        assert_eq!(hit.ray_id, 42);
+        assert!((hit.distance - 4.0).abs() < 1e-4);
+
+        let shutdown_slot = RingSlot {
+            header: FrameHeader {
+                magic: MAGIC,
+                version: PROTOCOL_VERSION,
+                msg_type: MSG_SHUTDOWN,
+                flags: 0,
+                payload_len: 0,
+                correlation_id: 100,
+                epoch_gen: 4,
+            },
+            ..Default::default()
+        };
+        assert!(cmd.try_push(&shutdown_slot));
+
+        let ack = loop {
+            if let Some(s) = cpl.try_pop() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for MSG_SHUTDOWN_ACK");
+            thread::yield_now();
+        };
+        assert_eq!(ack.header.msg_type, MSG_SHUTDOWN_ACK);
+        assert_eq!(ack.header.correlation_id, 100);
+
+        let rc = unsafe { chromoly_join(handle, 2000) };
+        assert_eq!(rc, 0);
+    }
+}
