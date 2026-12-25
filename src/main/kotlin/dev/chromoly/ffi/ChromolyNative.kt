@@ -9,6 +9,7 @@ import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Abstraction over the native Rust worker exports so runtime lifecycle tests can also
@@ -40,7 +41,6 @@ interface NativeBridge : AutoCloseable {
  * Requires `--enable-native-access=ALL-UNNAMED` on Java 21+ to avoid restricted-method warnings.
  */
 class ChromolyNative private constructor(
-    private val libraryArena: Arena,
     private val abiVersionHandle: MethodHandle,
     private val structSizesHandle: MethodHandle,
     private val startHandle: MethodHandle,
@@ -94,59 +94,68 @@ class ChromolyNative private constructor(
     override fun join(handle: MemorySegment, timeoutMs: Long): Int =
         joinHandle.invokeExact(handle, timeoutMs) as Int
 
-    override fun close() {
-        libraryArena.close()
-    }
+    /**
+     * Intentionally a no-op: `chromoly_core` hosts Rayon's process-wide thread pool, so
+     * unloading the library via `FreeLibrary`/`dlclose` while parked worker threads exist
+     * would cause a fatal access violation (`0xC0000005` / `SIGSEGV`). The shared data
+     * `Arena` owning the rings and payload slab is still closed cleanly in `ChromolyRuntime`.
+     */
+    override fun close() = Unit
 
     companion object {
+        private val loadedLibraries = ConcurrentHashMap<Path, ChromolyNative>()
+        private val globalLookupArena: Arena = Arena.global()
+
         fun load(libraryPath: Path): ChromolyNative {
-            val libraryArena = Arena.ofShared()
-            val lookup = SymbolLookup.libraryLookup(libraryPath, libraryArena)
-            val linker = Linker.nativeLinker()
+            val normalized = libraryPath.toAbsolutePath().normalize()
+            return loadedLibraries.computeIfAbsent(normalized) { path ->
+                val lookup = SymbolLookup.libraryLookup(path, globalLookupArena)
+                val linker = Linker.nativeLinker()
 
-            fun downcall(name: String, descriptor: FunctionDescriptor): MethodHandle {
-                val symbol = lookup.find(name).orElseThrow {
-                    UnsatisfiedLinkError("Missing symbol '$name' in native library $libraryPath")
+                fun downcall(name: String, descriptor: FunctionDescriptor): MethodHandle {
+                    val symbol = lookup.find(name).orElseThrow {
+                        UnsatisfiedLinkError("Missing symbol '$name' in native library $path")
+                    }
+                    return linker.downcallHandle(symbol, descriptor)
                 }
-                return linker.downcallHandle(symbol, descriptor)
+
+                val abiVersion = downcall(
+                    "chromoly_abi_version",
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT),
+                )
+                val structSizes = downcall(
+                    "chromoly_struct_sizes",
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                    ),
+                )
+                val start = downcall(
+                    "chromoly_start",
+                    FunctionDescriptor.of(
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                    ),
+                )
+                val join = downcall(
+                    "chromoly_join",
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                    ),
+                )
+
+                ChromolyNative(abiVersion, structSizes, start, join)
             }
-
-            val abiVersion = downcall(
-                "chromoly_abi_version",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT),
-            )
-            val structSizes = downcall(
-                "chromoly_struct_sizes",
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                ),
-            )
-            val start = downcall(
-                "chromoly_start",
-                FunctionDescriptor.of(
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_LONG,
-                ),
-            )
-            val join = downcall(
-                "chromoly_join",
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_LONG,
-                ),
-            )
-
-            return ChromolyNative(libraryArena, abiVersion, structSizes, start, join)
         }
     }
 }

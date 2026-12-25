@@ -92,7 +92,7 @@ class EmbeddedNativeExtractionTest {
     }
 
     @Test
-    fun `embedded native resource is extracted and loaded via SymbolLookup`(@TempDir tempDir: Path) {
+    fun `embedded native resource is extracted and loaded via SymbolLookup`() {
         val resourcePath = NativeLibraryLoader.embeddedResourcePath()
         val embeddedStream = javaClass.classLoader.getResourceAsStream(resourcePath)
         assertNotNull(
@@ -102,7 +102,7 @@ class EmbeddedNativeExtractionTest {
         val expectedSha = embeddedStream.use { NativeLibraryLoader.sha256Hex(it.readBytes()) }
 
         val resolved = NativeLibraryLoader.resolveAndExtract(
-            pluginDataDir = tempDir,
+            pluginDataDir = null,
             version = "1.0.0",
             classLoader = javaClass.classLoader,
         )
@@ -110,11 +110,12 @@ class EmbeddedNativeExtractionTest {
         assertEquals(NativeLibraryLoader.Source.EMBEDDED, resolved.source)
         assertEquals(resourcePath, resolved.resourcePath)
         assertEquals(expectedSha, resolved.sha256)
-        assertFalse(resolved.ephemeral)
-        assertTrue(resolved.path.startsWith(tempDir.resolve("natives")))
+        assertTrue(resolved.ephemeral)
         assertTrue(resolved.path.fileName.toString().contains(expectedSha.take(16)))
         assertEquals(expectedSha, NativeLibraryLoader.fileSha256Hex(resolved.path))
 
+        // Safe to call repeatedly: ChromolyNative caches the process-lifetime SymbolLookup handle
+        // so Rayon's global thread pool never loses its mapped DLL on Windows/POSIX.
         ChromolyNative.load(resolved.path).use { native ->
             assertEquals(ProtocolConstants.PROTOCOL_VERSION.toInt(), native.abiVersion())
             native.verifyStructSizes()
@@ -122,19 +123,21 @@ class EmbeddedNativeExtractionTest {
     }
 
     @Test
-    fun `ephemeral extraction cleans up file after close`() {
-        val resolved = NativeLibraryLoader.resolveAndExtract(
-            pluginDataDir = null,
+    fun `ephemeral extraction cleans up unmapped file after close`(@TempDir tempDir: Path) {
+        val payload = "chromoly-ephemeral-cleanup-test".toByteArray()
+        val resolved = NativeLibraryLoader.extractVerified(
+            bytes = payload,
+            targetDir = tempDir,
+            libraryFileName = "chromoly_core.dll",
             version = "1.0.0",
-            classLoader = javaClass.classLoader,
+            resourcePath = "natives/windows-x86_64/chromoly_core.dll",
+            ephemeral = true,
         )
-        assertNotNull(resolved)
         assertEquals(NativeLibraryLoader.Source.EMBEDDED, resolved.source)
         assertTrue(resolved.ephemeral)
         assertTrue(Files.isRegularFile(resolved.path))
 
         NativeLibraryLoader.cleanup(resolved)
-        // Best-effort check: deleteIfExists removes the file when not mapped.
         assertFalse(Files.exists(resolved.path))
     }
 }
