@@ -4,9 +4,28 @@ import dev.chromoly.compute.BlockFace
 import dev.chromoly.compute.RayHit
 import dev.chromoly.compute.RayInput
 import dev.chromoly.compute.RaycastService
+import dev.chromoly.protocol.ProtocolConstants
+import net.kyori.adventure.text.Component
+import net.kyori.adventure.text.minimessage.MiniMessage
 import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.sqrt
+
+/**
+ * Clean, muted Adventure/MiniMessage color palette for Chromoly command output.
+ * Avoids neon clutter while keeping headers, labels, values, wins, and warnings scannable.
+ */
+object ChromolyPalette {
+    val mm: MiniMessage = MiniMessage.miniMessage()
+
+    const val AQUA: String = "#67e8f9"     // headers / borders
+    const val SLATE: String = "#94a3b8"    // labels / secondary copy
+    const val DIM: String = "#64748b"      // separators
+    const val WHITE: String = "#f8fafc"    // crisp numeric values
+    const val EMERALD: String = "#6ee7b7"  // Chromoly wins / healthy status
+    const val AMBER: String = "#fcd34d"    // warnings / timeouts / slower
+
+    fun render(template: String): Component = mm.deserialize(template)
+}
 
 /**
  * Parameters for `/chromoly bench [raysPerTick] [ticks]`.
@@ -37,7 +56,8 @@ data class BenchmarkConfig(
 }
 
 /**
- * Aggregate timing and heap delta statistics for a single benchmark backend.
+ * Aggregate timing, Paper 50 ms tick-budget percentage, heap delta, and allocation rate
+ * statistics for a single benchmark backend.
  */
 data class BenchmarkStats(
     val label: String,
@@ -47,132 +67,285 @@ data class BenchmarkStats(
     val misses: Long,
     val avgTickMs: Double,
     val p99TickMs: Double,
+    val totalDurationMs: Double,
     val heapDeltaBytes: Long,
+    val allocatedBytes: Long,
 ) {
     val totalRays: Long
         get() = ticks.toLong() * raysPerTick.toLong()
 
+    /** Average tick duration as a percentage of the 50 ms Paper tick budget. */
+    val avgBudgetPct: Double
+        get() = (avgTickMs / PAPER_TICK_BUDGET_MS) * 100.0
+
+    /** p99 tick duration as a percentage of the 50 ms Paper tick budget. */
+    val p99BudgetPct: Double
+        get() = (p99TickMs / PAPER_TICK_BUDGET_MS) * 100.0
+
+    /** Estimated allocation rate in MB per tick (`totalPositiveDeltas / ticks`). */
+    val allocMbPerTick: Double
+        get() = if (ticks > 0) (allocatedBytes / BYTES_PER_MB) / ticks else 0.0
+
+    /** Estimated allocation rate in MB per second (`totalPositiveDeltas / totalSeconds`). */
+    val allocMbPerSec: Double
+        get() = if (totalDurationMs > 0.0) (allocatedBytes / BYTES_PER_MB) / (totalDurationMs / 1000.0) else 0.0
+
     fun formatLine(): String {
-        val heapMb = heapDeltaBytes / (1024.0 * 1024.0)
+        val heapMb = heapDeltaBytes / BYTES_PER_MB
         val sign = if (heapMb >= 0.0) "+" else ""
-        return "[$label] avg=${"%.3f".format(avgTickMs)} ms | p99=${"%.3f".format(p99TickMs)} ms | " +
-            "heap=${sign}${"%.2f".format(heapMb)} MiB | hits=$hits | misses=$misses"
+        return "[$label] avg=${"%.3f".format(avgTickMs)} ms (${"%.1f".format(avgBudgetPct)}% of 50 ms) | " +
+            "p99=${"%.3f".format(p99TickMs)} ms (${"%.1f".format(p99BudgetPct)}% of 50 ms) | " +
+            "heap=${sign}${"%.2f".format(heapMb)} MB | " +
+            "alloc=${"%.3f".format(allocMbPerTick)} MB/tick (${"%.2f".format(allocMbPerSec)} MB/s) | " +
+            "hits=$hits | misses=$misses"
+    }
+
+    /** Formats a styled Adventure/MiniMessage line with [highlight] color for the backend label. */
+    fun toComponent(highlightColor: String): Component {
+        val heapMb = heapDeltaBytes / BYTES_PER_MB
+        val sign = if (heapMb >= 0.0) "+" else ""
+        val avgColor = budgetColor(avgBudgetPct)
+        val p99Color = budgetColor(p99BudgetPct)
+        val s = ChromolyPalette.SLATE
+        val d = ChromolyPalette.DIM
+        val w = ChromolyPalette.WHITE
+        return ChromolyPalette.render(
+            "<$highlightColor><b>$label</b></$highlightColor> " +
+                "<$s>avg</$s> <$w>${"%.3f".format(avgTickMs)} ms</$w> <$avgColor>(${"%.1f".format(avgBudgetPct)}%)</$avgColor> " +
+                "<$d>│</$d> <$s>p99</$s> <$w>${"%.3f".format(p99TickMs)} ms</$w> <$p99Color>(${"%.1f".format(p99BudgetPct)}%)</$p99Color> " +
+                "<$d>│</$d> <$s>heap</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> " +
+                "<$d>│</$d> <$s>alloc</$s> <$w>${"%.3f".format(allocMbPerTick)} MB/t</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s> " +
+                "<$d>│</$d> <$s>hits</$s> <$w>$hits</$w>",
+        )
+    }
+
+    private fun budgetColor(pct: Double): String = when {
+        pct < 25.0 -> ChromolyPalette.EMERALD
+        pct < 80.0 -> ChromolyPalette.WHITE
+        else -> ChromolyPalette.AMBER
+    }
+
+    companion object {
+        const val PAPER_TICK_BUDGET_MS: Double = 50.0
+        const val BYTES_PER_MB: Double = 1024.0 * 1024.0
     }
 }
 
 /**
- * Pure-Kotlin baseline ray-vs-floor (`y < 0`) intersection matching Rust's `raycast_single`
- * so the JVM baseline and Chromoly Rust backends execute identical math.
+ * Axis-aligned bounding box for the deterministic 512-entity hitbox benchmark scene.
  */
-object JvmFloorRaycaster {
-    private const val DOUBLE_EPSILON: Double = 2.220446049250313E-16
+data class Aabb(
+    val targetId: Int,
+    val minX: Double,
+    val minY: Double,
+    val minZ: Double,
+    val maxX: Double,
+    val maxY: Double,
+    val maxZ: Double,
+)
 
-    fun raycastSingle(input: RayInput): RayHit {
+/**
+ * Deterministic static scene of 512 entity-sized 3D AABBs matching `rust-core/src/lib.rs`
+ * bit-for-bit. Every coordinate is an exact dyadic rational (multiple of 0.125).
+ */
+object JvmAabbScene {
+    private const val DOUBLE_EPSILON: Double = 2.220446049250313E-16
+    const val BOX_COUNT: Int = ProtocolConstants.AABB_SCENE_COUNT
+
+    val boxes: Array<Aabb> = Array(BOX_COUNT) { id ->
+        val gx = (id % 32).toDouble()
+        val gz = (id / 32).toDouble()
+        val cx = (gx - 16.0) * 2.5 + 0.5
+        val cz = gz * 2.5 + 4.0
+        val baseY = ((id * 3) % 8).toDouble() * 0.5
+        Aabb(
+            targetId = id,
+            minX = cx - 0.375,
+            maxX = cx + 0.375,
+            minY = baseY,
+            maxY = baseY + 1.75,
+            minZ = cz - 0.375,
+            maxZ = cz + 0.375,
+        )
+    }
+
+    /**
+     * Tests a single ray against all 512 AABBs using the slab method and returns the closest
+     * intersection (`blockX` stores `targetId`, or `-1` on miss; `face` stores hit normal).
+     */
+    fun raycastSingle(input: RayInput, scene: Array<Aabb> = boxes): RayHit {
         val miss = RayHit(
             hitX = 0.0,
             hitY = 0.0,
             hitZ = 0.0,
             distance = 0f,
             rayId = input.rayId,
-            blockX = 0,
+            blockX = -1,
             blockY = 0,
             blockZ = 0,
             face = BlockFace.NONE,
             hit = false,
         )
 
-        if (!input.maxDistance.isFinite() || input.maxDistance <= 0f) {
-            return miss
-        }
+        if (!input.maxDistance.isFinite() || input.maxDistance <= 0f) return miss
+        if (!input.originX.isFinite() || !input.originY.isFinite() || !input.originZ.isFinite()) return miss
 
         val dx = input.dirX.toDouble()
         val dy = input.dirY.toDouble()
         val dz = input.dirZ.toDouble()
         val lenSq = dx * dx + dy * dy + dz * dz
-        if (!lenSq.isFinite() || lenSq <= DOUBLE_EPSILON) {
-            return miss
-        }
+        if (!lenSq.isFinite() || lenSq <= DOUBLE_EPSILON) return miss
 
         val invLen = 1.0 / sqrt(lenSq)
         val ndx = dx * invLen
         val ndy = dy * invLen
         val ndz = dz * invLen
 
-        if (!input.originX.isFinite() || !input.originY.isFinite() || !input.originZ.isFinite()) {
-            return miss
+        val ox = input.originX
+        val oy = input.originY
+        val oz = input.originZ
+
+        var bestT = input.maxDistance.toDouble()
+        var bestTarget = -1
+        var bestFace = BlockFace.NONE
+
+        for (aabb in scene) {
+            var tMin = 0.0
+            var tMax = bestT
+            var hitFace = BlockFace.NONE
+            var hitBox = true
+
+            // X slab
+            if (ndx == 0.0) {
+                if (ox < aabb.minX || ox > aabb.maxX) hitBox = false
+            } else {
+                val inv = 1.0 / ndx
+                val t1 = (aabb.minX - ox) * inv
+                val t2 = (aabb.maxX - ox) * inv
+                val near: Double
+                val far: Double
+                val face: BlockFace
+                if (t1 <= t2) {
+                    near = t1; far = t2; face = BlockFace.WEST
+                } else {
+                    near = t2; far = t1; face = BlockFace.EAST
+                }
+                if (near > tMin) {
+                    tMin = near; hitFace = face
+                }
+                if (far < tMax) tMax = far
+                if (tMin > tMax) hitBox = false
+            }
+
+            // Y slab
+            if (hitBox) {
+                if (ndy == 0.0) {
+                    if (oy < aabb.minY || oy > aabb.maxY) hitBox = false
+                } else {
+                    val inv = 1.0 / ndy
+                    val t1 = (aabb.minY - oy) * inv
+                    val t2 = (aabb.maxY - oy) * inv
+                    val near: Double
+                    val far: Double
+                    val face: BlockFace
+                    if (t1 <= t2) {
+                        near = t1; far = t2; face = BlockFace.DOWN
+                    } else {
+                        near = t2; far = t1; face = BlockFace.UP
+                    }
+                    if (near > tMin) {
+                        tMin = near; hitFace = face
+                    }
+                    if (far < tMax) tMax = far
+                    if (tMin > tMax) hitBox = false
+                }
+            }
+
+            // Z slab
+            if (hitBox) {
+                if (ndz == 0.0) {
+                    if (oz < aabb.minZ || oz > aabb.maxZ) hitBox = false
+                } else {
+                    val inv = 1.0 / ndz
+                    val t1 = (aabb.minZ - oz) * inv
+                    val t2 = (aabb.maxZ - oz) * inv
+                    val near: Double
+                    val far: Double
+                    val face: BlockFace
+                    if (t1 <= t2) {
+                        near = t1; far = t2; face = BlockFace.NORTH
+                    } else {
+                        near = t2; far = t1; face = BlockFace.SOUTH
+                    }
+                    if (near > tMin) {
+                        tMin = near; hitFace = face
+                    }
+                    if (far < tMax) tMax = far
+                    if (tMin > tMax) hitBox = false
+                }
+            }
+
+            if (hitBox && tMax >= 0.0 && tMin >= 0.0 && tMin <= bestT) {
+                if (bestTarget == -1 || tMin < bestT) {
+                    bestT = tMin
+                    bestTarget = aabb.targetId
+                    bestFace = hitFace
+                }
+            }
         }
 
-        if (input.originY < 0.0) {
-            return RayHit(
-                hitX = input.originX,
-                hitY = input.originY,
-                hitZ = input.originZ,
-                distance = 0f,
-                rayId = input.rayId,
-                blockX = floor(input.originX).toInt(),
-                blockY = floor(input.originY).toInt(),
-                blockZ = floor(input.originZ).toInt(),
-                face = BlockFace.UP,
-                hit = true,
-            )
-        }
-
-        if (ndy >= 0.0) {
-            return miss
-        }
-
-        val t = -input.originY / ndy
-        if (!t.isFinite() || t < 0.0 || t > input.maxDistance.toDouble()) {
-            return miss
-        }
-
-        val hx = input.originX + ndx * t
-        val hy = 0.0
-        val hz = input.originZ + ndz * t
+        if (bestTarget < 0) return miss
 
         return RayHit(
-            hitX = hx,
-            hitY = hy,
-            hitZ = hz,
-            distance = t.toFloat(),
+            hitX = ox + ndx * bestT,
+            hitY = oy + ndy * bestT,
+            hitZ = oz + ndz * bestT,
+            distance = bestT.toFloat(),
             rayId = input.rayId,
-            blockX = floor(hx).toInt(),
-            blockY = -1,
-            blockZ = floor(hz).toInt(),
-            face = BlockFace.UP,
+            blockX = bestTarget,
+            blockY = 0,
+            blockZ = 0,
+            face = bestFace,
             hit = true,
         )
     }
 
-    fun raycastBatch(inputs: List<RayInput>): List<RayHit> {
+    fun raycastBatch(inputs: List<RayInput>, scene: Array<Aabb> = boxes): List<RayHit> {
         val out = ArrayList<RayHit>(inputs.size)
         for (i in inputs.indices) {
-            out.add(raycastSingle(inputs[i]))
+            out.add(raycastSingle(inputs[i], scene))
         }
         return out
     }
 }
 
 /**
- * Generates deterministic ray batches and computes average / p99 tick statistics for
- * back-to-back JVM Baseline vs. Chromoly Rust (FFM + Rayon) benchmarks.
+ * Generates deterministic ray batches aimed across the 512-entity AABB scene and computes
+ * average, p99, 50 ms Paper tick-budget %, heap delta, and allocation rate statistics.
  */
 object RaycastBenchmarkRunner {
-    /** Builds one deterministic ray batch with half pointing downward (hits) and half upward (misses). */
+    /**
+     * Builds one deterministic ray batch fanned across the 512-AABB entity hitbox grid
+     * (`x in [-40, 40]`, `y in [0, 5]`, `z in [4, 41.5]`), mixing direct hits and misses.
+     */
     fun buildRayBatch(raysPerTick: Int, tickIndex: Int = 0): List<RayInput> {
         val batch = ArrayList<RayInput>(raysPerTick)
-        val zOffset = (tickIndex % 32) * 0.25
+        val yShift = (tickIndex % 5) * 0.25
         for (i in 0 until raysPerTick) {
-            val down = (i and 1) == 0
-            val tiltX = ((i % 7) - 3) * 0.05f
+            val col = i % 32
+            val gx = (col - 16) * 2.5 + 0.5
+            val offsetX = if ((i and 3) == 3) 1.25 else 0.0 // ~25% clean misses between columns
+            val oy = ((i * 3) % 8) * 0.5 + 0.75 + yShift * 0.5
+            val dz = if ((i and 7) == 7) -1f else 1f // occasional backward ray miss
+            val tiltX = ((i % 5) - 2) * 0.04f
             batch.add(
                 RayInput(
-                    originX = (i % 64) + 0.5,
-                    originY = 16.0 + (tickIndex % 8) * 0.5,
-                    originZ = ((i / 64) % 64) + 0.5 + zOffset,
+                    originX = gx + offsetX,
+                    originY = oy,
+                    originZ = 0.0,
                     dirX = tiltX,
-                    dirY = if (down) -1f else 1f,
-                    dirZ = 0f,
+                    dirY = 0f,
+                    dirZ = dz,
                     maxDistance = 64f,
                     rayId = i,
                 ),
@@ -181,7 +354,7 @@ object RaycastBenchmarkRunner {
         return batch
     }
 
-    /** Computes mean and nearest-rank p99 duration (in milliseconds) from nanosecond samples. */
+    /** Computes mean, nearest-rank p99 (ms), budget percentages, and allocation rate from samples. */
     fun computeStats(
         label: String,
         config: BenchmarkConfig,
@@ -189,13 +362,15 @@ object RaycastBenchmarkRunner {
         hits: Long,
         misses: Long,
         heapDeltaBytes: Long,
+        allocatedBytes: Long = heapDeltaBytes.coerceAtLeast(0L),
     ): BenchmarkStats {
         require(samplesNanos.isNotEmpty()) { "samplesNanos must not be empty" }
         var sum = 0.0
         for (ns in samplesNanos) {
             sum += ns.toDouble()
         }
-        val avgMs = (sum / samplesNanos.size) / 1_000_000.0
+        val totalMs = sum / 1_000_000.0
+        val avgMs = totalMs / samplesNanos.size
         val sorted = samplesNanos.clone()
         sorted.sort()
         val p99Index = (ceil(sorted.size * 0.99).toInt() - 1).coerceIn(0, sorted.lastIndex)
@@ -209,7 +384,9 @@ object RaycastBenchmarkRunner {
             misses = misses,
             avgTickMs = avgMs,
             p99TickMs = p99Ms,
+            totalDurationMs = totalMs,
             heapDeltaBytes = heapDeltaBytes,
+            allocatedBytes = allocatedBytes,
         )
     }
 
@@ -217,23 +394,29 @@ object RaycastBenchmarkRunner {
     fun usedHeapBytes(runtime: Runtime = Runtime.getRuntime()): Long =
         runtime.totalMemory() - runtime.freeMemory()
 
-    /** Runs the pure Kotlin main-thread ray-vs-floor baseline benchmark on [batches]. */
+    /** Runs the pure Kotlin main-thread 512-AABB slab intersection baseline benchmark. */
     fun runJvmBaseline(config: BenchmarkConfig, batches: List<List<RayInput>>): BenchmarkStats {
         val samples = LongArray(batches.size)
         var hits = 0L
         var misses = 0L
+        var allocatedBytes = 0L
 
-        val heapBefore = usedHeapBytes()
+        val heapStart = usedHeapBytes()
         for (tick in batches.indices) {
+            val tickHeapBefore = usedHeapBytes()
             val start = System.nanoTime()
-            val results = JvmFloorRaycaster.raycastBatch(batches[tick])
+            val results = JvmAabbScene.raycastBatch(batches[tick])
             val elapsed = System.nanoTime() - start
+            val tickHeapDelta = usedHeapBytes() - tickHeapBefore
+            if (tickHeapDelta > 0L) {
+                allocatedBytes += tickHeapDelta
+            }
             samples[tick] = elapsed
             for (r in results) {
                 if (r.hit) hits++ else misses++
             }
         }
-        val heapDelta = usedHeapBytes() - heapBefore
+        val heapDelta = usedHeapBytes() - heapStart
 
         return computeStats(
             label = "JVM Baseline",
@@ -242,30 +425,35 @@ object RaycastBenchmarkRunner {
             hits = hits,
             misses = misses,
             heapDeltaBytes = heapDelta,
+            allocatedBytes = allocatedBytes,
         )
     }
 
-    /** Runs the Chromoly Rust (FFM + Rayon) round-trip benchmark using the exact same [batches]. */
+    /** Runs the Chromoly Rust (FFM + Rayon) 512-AABB slab intersection round-trip benchmark. */
     fun runRustBenchmark(
         config: BenchmarkConfig,
         batches: List<List<RayInput>>,
         service: RaycastService,
-        timeoutPerTickMs: Long = 2_000L,
+        timeoutPerTickMs: Long = 5_000L,
     ): BenchmarkStats {
         val maxPerBatch = service.maxRaysPerBatch().coerceAtLeast(1)
         val samples = LongArray(batches.size)
         var hits = 0L
         var misses = 0L
+        var allocatedBytes = 0L
 
-        val heapBefore = usedHeapBytes()
+        val heapStart = usedHeapBytes()
         for (tick in batches.indices) {
             val batch = batches[tick]
+            val tickHeapBefore = usedHeapBytes()
             val start = System.nanoTime()
 
             val futures = if (batch.size <= maxPerBatch) {
-                listOf(service.submitBatch(batch))
+                listOf(service.submitBatch(batch, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB))
             } else {
-                batch.chunked(maxPerBatch).map { service.submitBatch(it) }
+                batch.chunked(maxPerBatch).map {
+                    service.submitBatch(it, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB)
+                }
             }
 
             val deadline = System.currentTimeMillis() + timeoutPerTickMs
@@ -281,6 +469,10 @@ object RaycastBenchmarkRunner {
                 }
             }
             val elapsed = System.nanoTime() - start
+            val tickHeapDelta = usedHeapBytes() - tickHeapBefore
+            if (tickHeapDelta > 0L) {
+                allocatedBytes += tickHeapDelta
+            }
             samples[tick] = elapsed
 
             for (f in futures) {
@@ -290,15 +482,16 @@ object RaycastBenchmarkRunner {
                 }
             }
         }
-        val heapDelta = usedHeapBytes() - heapBefore
+        val heapDelta = usedHeapBytes() - heapStart
 
         return computeStats(
-            label = "Chromoly Rust (FFM + Rayon)",
+            label = "Chromoly Rust",
             config = config,
             samplesNanos = samples,
             hits = hits,
             misses = misses,
             heapDeltaBytes = heapDelta,
+            allocatedBytes = allocatedBytes,
         )
     }
 }

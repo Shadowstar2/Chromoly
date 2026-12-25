@@ -101,6 +101,7 @@ class ChromolyRuntime(
     /** Submits a batch command owned by the Paper main tick thread. */
     internal fun submitBatch(
         msgType: Short,
+        flags: Int = 0,
         itemCount: Int,
         inputBytes: Int,
         outputBytes: Int,
@@ -134,7 +135,7 @@ class ChromolyRuntime(
                 magic = ProtocolConstants.MAGIC,
                 version = ProtocolConstants.PROTOCOL_VERSION,
                 msgType = msgType,
-                flags = 0,
+                flags = flags,
                 payloadLen = inputBytes,
                 correlationId = correlationId,
                 epochGen = epoch,

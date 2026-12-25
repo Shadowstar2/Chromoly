@@ -16,6 +16,10 @@ object ProtocolConstants {
     const val MSG_SHUTDOWN_ACK: Short = 254
     const val MSG_SHUTDOWN: Short = 255
 
+    // FrameHeader.flags bits
+    const val FLAG_SCENE_MULTI_AABB: Int = 1
+    const val AABB_SCENE_COUNT: Int = 512
+
     // Status codes returned in completion RingSlot.status
     const val STATUS_OK: Int = 0
     const val STATUS_INVALID_HEADER: Int = 1

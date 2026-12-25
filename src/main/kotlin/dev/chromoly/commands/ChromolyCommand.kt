@@ -6,23 +6,28 @@ import com.mojang.brigadier.tree.LiteralCommandNode
 import dev.chromoly.compute.ChromolyRuntime
 import dev.chromoly.compute.RaycastService
 import dev.chromoly.ffi.NativeAccessCheck
+import dev.chromoly.protocol.ProtocolConstants
 import io.papermc.paper.command.brigadier.CommandSourceStack
 import io.papermc.paper.command.brigadier.Commands
+import net.kyori.adventure.text.Component
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.bukkit.command.CommandSender
+import org.bukkit.command.ConsoleCommandSender
 import java.util.logging.Logger
 
 /**
  * Paper 1.21+ Brigadier command tree for `/chromoly` (permission: `chromoly.admin`).
  *
- * Subcommands:
- * - `/chromoly status`
- * - `/chromoly bench [raysPerTick] [ticks]` (defaults: `4096` rays/tick, `100` ticks)
+ * Output uses clean Adventure/MiniMessage colors (soft cyan headers, muted slate labels,
+ * mint/emerald for Chromoly wins, warm amber for warnings/timeouts, crisp white values).
  */
 class ChromolyCommand(
     private val runtimeProvider: () -> ChromolyRuntime?,
     private val raycastProvider: () -> RaycastService?,
     private val logger: Logger,
 ) {
+    private val plain = PlainTextComponentSerializer.plainText()
+
     fun buildLiteral(): LiteralCommandNode<CommandSourceStack> =
         Commands.literal("chromoly")
             .requires { it.sender.hasPermission(PERMISSION) }
@@ -57,11 +62,7 @@ class ChromolyCommand(
                         )
                             .executes { ctx ->
                                 val rays = IntegerArgumentType.getInteger(ctx, "raysPerTick")
-                                handleBench(
-                                    ctx.source.sender,
-                                    rays,
-                                    BenchmarkConfig.DEFAULT_TICKS,
-                                )
+                                handleBench(ctx.source.sender, rays, BenchmarkConfig.DEFAULT_TICKS)
                                 Command.SINGLE_SUCCESS
                             }
                             .then(
@@ -86,38 +87,75 @@ class ChromolyCommand(
     private fun handleStatus(sender: CommandSender) {
         val rt = runtimeProvider()
         val nativeAccess = NativeAccessCheck.isEnabled(ChromolyCommand::class.java)
+        val a = ChromolyPalette.AQUA
+        val s = ChromolyPalette.SLATE
+        val d = ChromolyPalette.DIM
+        val w = ChromolyPalette.WHITE
+        val accessColor = if (nativeAccess) ChromolyPalette.EMERALD else ChromolyPalette.AMBER
+
         if (rt == null) {
-            emit(sender, "Chromoly status: INACTIVE | nativeAccess=$nativeAccess")
+            emit(
+                sender,
+                ChromolyPalette.render(
+                    "<$a><b>Chromoly</b></$a> <$d>│</$d> <${ChromolyPalette.AMBER}>INACTIVE</${ChromolyPalette.AMBER}> " +
+                        "<$d>│</$d> <$s>nativeAccess</$s> <$accessColor>$nativeAccess</$accessColor>",
+                ),
+            )
             return
         }
+
         emit(
             sender,
-            "Chromoly status: ACTIVE | epoch=${rt.epochTracker.current()} | " +
-                "completed=${rt.completedBatches()} | pending=${rt.pendingCount()} | " +
-                "droppedStale=${rt.droppedStaleFrames()} | slabFree=${rt.slab.availableSlots()} | " +
-                "nativeAccess=$nativeAccess",
+            ChromolyPalette.render(
+                "<$a><b>Chromoly</b></$a> <$d>│</$d> <${ChromolyPalette.EMERALD}>ACTIVE</${ChromolyPalette.EMERALD}> " +
+                    "<$d>│</$d> <$s>epoch</$s> <$w>${rt.epochTracker.current()}</$w> " +
+                    "<$d>│</$d> <$s>done</$s> <$w>${rt.completedBatches()}</$w> " +
+                    "<$d>│</$d> <$s>pending</$s> <$w>${rt.pendingCount()}</$w> " +
+                    "<$d>│</$d> <$s>stale</$s> <$w>${rt.droppedStaleFrames()}</$w> " +
+                    "<$d>│</$d> <$s>slabFree</$s> <$w>${rt.slab.availableSlots()}</$w> " +
+                    "<$d>│</$d> <$s>nativeAccess</$s> <$accessColor>$nativeAccess</$accessColor>",
+            ),
         )
     }
 
     private fun handleBench(sender: CommandSender, raysPerTick: Int, ticks: Int) {
         val service = raycastProvider()
         val rt = runtimeProvider()
+        val a = ChromolyPalette.AQUA
+        val s = ChromolyPalette.SLATE
+        val d = ChromolyPalette.DIM
+        val w = ChromolyPalette.WHITE
+        val e = ChromolyPalette.EMERALD
+        val warn = ChromolyPalette.AMBER
+
         if (service == null || rt == null) {
-            emit(sender, "Chromoly native runtime is inactive; benchmark aborted.")
+            emit(
+                sender,
+                ChromolyPalette.render("<$warn>Chromoly native runtime is inactive; benchmark aborted.</$warn>"),
+            )
             return
         }
 
         val config = try {
             BenchmarkConfig.validate(raysPerTick, ticks)
         } catch (ex: IllegalArgumentException) {
-            emit(sender, "Invalid benchmark arguments: ${ex.message}")
+            emit(
+                sender,
+                ChromolyPalette.render("<$warn>Invalid benchmark arguments: ${ex.message}</$warn>"),
+            )
             return
         }
 
         val totalRays = config.raysPerTick.toLong() * config.ticks.toLong()
+        val totalTests = totalRays * ProtocolConstants.AABB_SCENE_COUNT.toLong()
         emit(
             sender,
-            "=== Chromoly Benchmark (${config.raysPerTick} rays/tick x ${config.ticks} ticks = $totalRays rays) ===",
+            ChromolyPalette.render(
+                "<$a><b>━━ Chromoly Benchmark</b></$a> <$d>│</$d> " +
+                    "<$w>${config.raysPerTick}</$w> <$s>rays/tick ×</$s> <$w>${config.ticks}</$w> <$s>ticks</$s> " +
+                    "<$d>│</$d> <$w>${ProtocolConstants.AABB_SCENE_COUNT}</$w> <$s>AABBs/ray</$s> " +
+                    "<$s>(${"%.1f".format(totalTests / 1_000_000.0)}M slab tests)</$s>",
+            ),
         )
 
         val batches = (0 until config.ticks).map { tick ->
@@ -128,23 +166,45 @@ class ChromolyCommand(
         val rustStats = try {
             RaycastBenchmarkRunner.runRustBenchmark(config, batches, service)
         } catch (t: Throwable) {
-            emit(sender, jvmStats.formatLine())
-            emit(sender, "[Chromoly Rust] FAILED: ${t.message ?: t::class.simpleName}")
+            emit(sender, jvmStats.toComponent(SLATE_HEADER))
+            emit(
+                sender,
+                ChromolyPalette.render("<$warn><b>Chromoly Rust</b> failed: ${t.message ?: t::class.simpleName}</$warn>"),
+            )
             return
         }
 
+        val rustWins = rustStats.avgTickMs < jvmStats.avgTickMs
         val speedup = if (rustStats.avgTickMs > 0.0) jvmStats.avgTickMs / rustStats.avgTickMs else 0.0
-        emit(sender, jvmStats.formatLine())
-        emit(sender, rustStats.formatLine())
-        emit(sender, "Speedup (avg tick): ${"%.2f".format(speedup)}x | epoch=${rt.epochTracker.current()}")
+        val speedupColor = if (rustWins) e else warn
+        val rustLabelColor = if (rustWins) e else w
+
+        emit(sender, jvmStats.toComponent(SLATE_HEADER))
+        emit(sender, rustStats.toComponent(rustLabelColor))
+        emit(
+            sender,
+            ChromolyPalette.render(
+                "<$s>Result</$s> <$d>│</$d> <$s>speedup</$s> <$speedupColor><b>${"%.2f".format(speedup)}×</b></$speedupColor> " +
+                    "<$d>│</$d> <$s>parity</$s> " +
+                    if (jvmStats.hits == rustStats.hits && jvmStats.misses == rustStats.misses) {
+                        "<$e>EXACT</$e>"
+                    } else {
+                        "<$warn>MISMATCH (${jvmStats.hits} vs ${rustStats.hits})</$warn>"
+                    } +
+                    " <$d>│</$d> <$s>epoch</$s> <$w>${rt.epochTracker.current()}</$w>",
+            ),
+        )
     }
 
-    private fun emit(sender: CommandSender, message: String) {
-        sender.sendPlainMessage(message)
-        logger.info(message)
+    private fun emit(sender: CommandSender, component: Component) {
+        sender.sendMessage(component)
+        if (sender !is ConsoleCommandSender) {
+            logger.info(plain.serialize(component))
+        }
     }
 
     companion object {
         const val PERMISSION: String = "chromoly.admin"
+        private const val SLATE_HEADER: String = "#cbd5e1"
     }
 }

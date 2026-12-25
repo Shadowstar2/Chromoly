@@ -20,9 +20,15 @@ class RaycastService(
     /**
      * Submits a batch of [rays] for parallel Rayon execution in `rust-core`.
      *
+     * Pass [flags] = [ProtocolConstants.FLAG_SCENE_MULTI_AABB] to raycast against the
+     * deterministic 512-entity static AABB scene (closest `targetId`, `tHit`, and face normal).
+     *
      * Must be invoked from the Paper main tick thread.
      */
-    fun submitBatch(rays: List<RayInput>): CompletableFuture<List<RayHit>> {
+    fun submitBatch(
+        rays: List<RayInput>,
+        flags: Int = 0,
+    ): CompletableFuture<List<RayHit>> {
         if (rays.isEmpty()) {
             return CompletableFuture.completedFuture(emptyList())
         }
@@ -36,6 +42,7 @@ class RaycastService(
 
         return runtime.submitBatch(
             msgType = ProtocolConstants.MSG_BATCH_RAYCAST,
+            flags = flags,
             itemCount = count,
             inputBytes = inputBytesLong.toInt(),
             outputBytes = outputBytesLong.toInt(),
