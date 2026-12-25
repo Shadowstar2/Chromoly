@@ -17,14 +17,31 @@ import kotlin.math.sqrt
 object ChromolyPalette {
     val mm: MiniMessage = MiniMessage.miniMessage()
 
-    const val AQUA: String = "#67e8f9"     // headers / borders
-    const val SLATE: String = "#94a3b8"    // labels / secondary copy
-    const val DIM: String = "#64748b"      // separators
-    const val WHITE: String = "#f8fafc"    // crisp numeric values
-    const val EMERALD: String = "#6ee7b7"  // Chromoly wins / healthy status
-    const val AMBER: String = "#fcd34d"    // warnings / timeouts / slower
+    const val AQUA: String = "#67e8f9"     // headers / subtle accents
+    const val SLATE: String = "#94a3b8"    // muted gray labels
+    const val DIM: String = "#64748b"      // separators / bullets
+    const val WHITE: String = "#f8fafc"    // crisp values
+    const val EMERALD: String = "#6ee7b7"  // healthy / Chromoly wins
+    const val AMBER: String = "#fcd34d"    // warnings / degraded / restart notice
+    const val RED: String = "#f87171"      // errors / failures
 
     fun render(template: String): Component = mm.deserialize(template)
+
+    /** Renders a Spark-style card header using the configured MiniMessage [prefix]. */
+    fun header(prefix: String, title: String): Component =
+        render("$prefix <$WHITE><b>$title</b></$WHITE>")
+
+    /** Renders an indented label/value line with optional trailing detail. */
+    fun field(label: String, value: String, valueColor: String = WHITE, indent: String = "  "): Component =
+        render("$indent<$SLATE>$label:</$SLATE> <$valueColor>$value</$valueColor>")
+
+    /** Renders an indented warning/notice line in amber. */
+    fun warn(text: String, indent: String = "  "): Component =
+        render("$indent<$AMBER>$text</$AMBER>")
+
+    /** Renders an indented error line in red. */
+    fun error(text: String, indent: String = "  "): Component =
+        render("$indent<$RED>$text</$RED>")
 }
 
 /**
@@ -112,7 +129,44 @@ data class BenchmarkStats(
             "hits=$hits | misses=$misses"
     }
 
-    /** Formats a styled Adventure/MiniMessage line with [highlight] color for the backend label. */
+    /** Formats a Spark-style multi-line section for this benchmark backend. */
+    fun toCardLines(highlightColor: String, includeSeparateRoundTrip: Boolean): List<Component> {
+        val heapMb = heapDeltaBytes / BYTES_PER_MB
+        val sign = if (heapMb >= 0.0) "+" else ""
+        val mainAvgColor = budgetColor(avgMainBudgetPct)
+        val mainP99Color = budgetColor(p99MainBudgetPct)
+        val rtAvgColor = budgetColor(avgRoundTripBudgetPct)
+        val rtP99Color = budgetColor(p99RoundTripBudgetPct)
+        val s = ChromolyPalette.SLATE
+        val d = ChromolyPalette.DIM
+        val w = ChromolyPalette.WHITE
+
+        val lines = ArrayList<Component>(4)
+        lines.add(ChromolyPalette.render("  <$highlightColor><b>$label</b></$highlightColor>"))
+        lines.add(
+            ChromolyPalette.render(
+                "    <$s>Main-thread:</$s> <$w>${"%.3f".format(avgMainMs)} ms</$w> <$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}% of 50 ms)</$mainAvgColor>" +
+                    " <$d>·</$d> <$w>${"%.3f".format(p99MainMs)} ms</$w> <$s>p99</$s> <$mainP99Color>(${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color>",
+            ),
+        )
+        if (includeSeparateRoundTrip) {
+            lines.add(
+                ChromolyPalette.render(
+                    "    <$s>Round-trip:</$s> <$w>${"%.3f".format(avgRoundTripMs)} ms</$w> <$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}% of 50 ms)</$rtAvgColor>" +
+                        " <$d>·</$d> <$w>${"%.3f".format(p99RoundTripMs)} ms</$w> <$s>p99</$s> <$rtP99Color>(${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color>",
+                ),
+            )
+        }
+        lines.add(
+            ChromolyPalette.render(
+                "    <$s>Memory:</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> <$s>net</$s>" +
+                    " <$d>·</$d> <$w>${"%.3f".format(allocMbPerTick)} MB/tick</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s>",
+            ),
+        )
+        return lines
+    }
+
+    /** Formats a styled Adventure/MiniMessage summary line (kept for compact rendering/tests). */
     fun toComponent(highlightColor: String): Component {
         val heapMb = heapDeltaBytes / BYTES_PER_MB
         val sign = if (heapMb >= 0.0) "+" else ""
@@ -127,11 +181,11 @@ data class BenchmarkStats(
             "<$highlightColor><b>$label</b></$highlightColor> " +
                 "<$s>main</$s> <$w>${"%.3f".format(avgMainMs)}/${"%.3f".format(p99MainMs)} ms</$w> " +
                 "<$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}%</$mainAvgColor><$s>/</$s><$mainP99Color>${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color> " +
-                "<$d>│</$d> <$s>rt</$s> <$w>${"%.3f".format(avgRoundTripMs)}/${"%.3f".format(p99RoundTripMs)} ms</$w> " +
+                "<$d>·</$d> <$s>rt</$s> <$w>${"%.3f".format(avgRoundTripMs)}/${"%.3f".format(p99RoundTripMs)} ms</$w> " +
                 "<$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}%</$rtAvgColor><$s>/</$s><$rtP99Color>${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color> " +
-                "<$d>│</$d> <$s>heap</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> " +
-                "<$d>│</$d> <$s>alloc</$s> <$w>${"%.3f".format(allocMbPerTick)} MB/t</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s> " +
-                "<$d>│</$d> <$s>hits</$s> <$w>$hits</$w>",
+                "<$d>·</$d> <$s>heap</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> " +
+                "<$d>·</$d> <$s>alloc</$s> <$w>${"%.3f".format(allocMbPerTick)} MB/t</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s> " +
+                "<$d>·</$d> <$s>hits</$s> <$w>$hits</$w>",
         )
     }
 
@@ -427,8 +481,14 @@ object RaycastBenchmarkRunner {
     }
 
     /** Runs the pure Kotlin main-thread 512-AABB slab intersection baseline benchmark. */
-    fun runJvmBaseline(config: BenchmarkConfig, batches: List<List<RayInput>>): BenchmarkStats {
-        runPrePhaseGc()
+    fun runJvmBaseline(
+        config: BenchmarkConfig,
+        batches: List<List<RayInput>>,
+        gcBeforePhase: Boolean = true,
+    ): BenchmarkStats {
+        if (gcBeforePhase) {
+            runPrePhaseGc()
+        }
         val samples = LongArray(batches.size)
         var hits = 0L
         var misses = 0L
@@ -473,8 +533,11 @@ object RaycastBenchmarkRunner {
         batches: List<List<RayInput>>,
         service: RaycastService,
         timeoutPerTickMs: Long = 5_000L,
+        gcBeforePhase: Boolean = true,
     ): BenchmarkStats {
-        runPrePhaseGc()
+        if (gcBeforePhase) {
+            runPrePhaseGc()
+        }
         val maxPerBatch = service.maxRaysPerBatch().coerceAtLeast(1)
         val mainSamples = LongArray(batches.size)
         val roundTripSamples = LongArray(batches.size)

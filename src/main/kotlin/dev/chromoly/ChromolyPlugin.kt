@@ -3,6 +3,8 @@ package dev.chromoly
 import dev.chromoly.commands.ChromolyCommand
 import dev.chromoly.compute.ChromolyRuntime
 import dev.chromoly.compute.RaycastService
+import dev.chromoly.config.ChromolyConfig
+import dev.chromoly.config.ReloadOutcome
 import dev.chromoly.ffi.ChromolyNative
 import dev.chromoly.ffi.NativeAccessCheck
 import dev.chromoly.ffi.NativeLibraryLoader
@@ -17,14 +19,12 @@ import org.bukkit.scheduler.BukkitTask
 /**
  * Chromoly v1.0.0 Paper 1.21+ entrypoint (single-JAR drop-in plugin).
  *
- * Checks JVM native access (`--enable-native-access=ALL-UNNAMED`), extracts the embedded
- * `natives/<os>-<arch>/<library>` Rust cdylib with SHA-256 verification, loads it via FFM
- * `SymbolLookup.libraryLookup`, and registers `/chromoly` (`chromoly.admin`).
+ * Loads `config.yml`, checks JVM native access (`--enable-native-access=ALL-UNNAMED`),
+ * extracts the embedded `natives/<os>-<arch>/<library>` Rust cdylib with SHA-256 verification,
+ * loads it via FFM `SymbolLookup.libraryLookup`, and registers `/chromoly` with granular
+ * LuckPerms permissions (`chromoly.status`, `chromoly.bench`, `chromoly.reload`, `chromoly.*`).
  *
- * Runs strictly on Paper's main tick thread (no Folia region-routing abstractions):
- * - Single producer on `cmdRing`, single consumer on `cplRing` drained once per tick.
- * - Increments atomic `epoch_gen` on [WorldUnloadEvent] and [onDisable].
- * - Performs ordered shutdown (`MSG_SHUTDOWN` -> `MSG_SHUTDOWN_ACK` -> join -> close Arena).
+ * Runs strictly on Paper's main tick thread (no Folia region-routing abstractions).
  */
 class ChromolyPlugin : JavaPlugin(), Listener {
     var runtime: ChromolyRuntime? = null
@@ -33,27 +33,45 @@ class ChromolyPlugin : JavaPlugin(), Listener {
     var raycastService: RaycastService? = null
         private set
 
+    @Volatile
+    var activeConfig: ChromolyConfig = ChromolyConfig()
+        private set
+
+    private var startupConfig: ChromolyConfig = ChromolyConfig()
     private var drainTask: BukkitTask? = null
     private var resolvedNative: NativeLibraryLoader.ResolvedNative? = null
 
     override fun onEnable() {
         val version = pluginMeta.version
 
-        // Register /chromoly Brigadier command tree (permission: chromoly.admin).
+        saveDefaultConfig()
+        val loadedConfig = try {
+            ChromolyConfig.fromSection(config)
+        } catch (t: Throwable) {
+            logger.severe("Invalid config.yml (${t.message}); falling back to safe defaults.")
+            ChromolyConfig()
+        }
+        startupConfig = loadedConfig
+        activeConfig = loadedConfig
+
+        // Register /chromoly Brigadier command tree with granular permissions.
         lifecycleManager.registerEventHandler(LifecycleEvents.COMMANDS) { event ->
             val command = ChromolyCommand(
                 runtimeProvider = { runtime },
                 raycastProvider = { raycastService },
+                configProvider = { activeConfig },
+                startupRuntimeProvider = { startupConfig },
+                reloadAction = { reloadChromolyConfig() },
                 logger = logger,
             )
             event.registrar().register(
                 command.buildLiteral(),
-                "Inspect Chromoly status or benchmark JVM vs Rust/Rayon raycasting.",
+                "Inspect Chromoly status, benchmark raycasting, or reload config.",
                 listOf("cml"),
             )
         }
 
-        if (!NativeAccessCheck.isEnabled(ChromolyPlugin::class.java)) {
+        if (activeConfig.diagnostics.warnMissingNativeAccess && !NativeAccessCheck.isEnabled(ChromolyPlugin::class.java)) {
             logger.warning(
                 "Tip: native access is not enabled for ALL-UNNAMED; start Paper with ${NativeAccessCheck.REQUIRED_FLAG} (or set JDK_JAVA_OPTIONS) to silence FFM warnings.",
             )
@@ -87,8 +105,8 @@ class ChromolyPlugin : JavaPlugin(), Listener {
             val rt = ChromolyRuntime(
                 bridge = nativeBridge,
                 logger = logger,
-                ringCapacity = ProtocolConstants.DEFAULT_RING_CAPACITY,
-                slabBytes = ProtocolConstants.DEFAULT_SLAB_BYTES,
+                ringCapacity = startupConfig.runtime.ringCapacity,
+                slabBytes = startupConfig.runtime.slabBytes,
                 maxInFlight = ProtocolConstants.DEFAULT_MAX_IN_FLIGHT,
             )
             rt.start()
@@ -106,17 +124,45 @@ class ChromolyPlugin : JavaPlugin(), Listener {
 
             val shaNote = resolved.shortSha256?.let { ", sha256=$it" } ?: ""
             logger.info(
-                "Chromoly v$version enabled (native source=${resolved.source}, path=${resolved.path}$shaNote)",
+                "Chromoly v$version enabled (slab=${startupConfig.runtime.slabSizeMb}MB, " +
+                    "ring=${startupConfig.runtime.ringCapacity}, source=${resolved.source}$shaNote)",
             )
         } catch (t: Throwable) {
             logger.severe("Failed to initialize Chromoly native bridge from ${resolved.path}: ${t.message}")
-            val clean = runtime?.shutdown(ProtocolConstants.DEFAULT_SHUTDOWN_TIMEOUT_MS) ?: true
+            val clean = runtime?.shutdown(startupConfig.runtime.workerShutdownTimeoutMs) ?: true
             if (clean) {
                 NativeLibraryLoader.cleanup(resolvedNative)
             }
             resolvedNative = null
             runtime = null
             raycastService = null
+        }
+    }
+
+    /**
+     * Hot-reloads `benchmark` and `diagnostics` sections from `config.yml` and bumps `epoch_gen`.
+     * Never hot-swaps `chromoly_core.dll` or resizes the off-heap `Arena`; reports any changed
+     * `runtime.*` keys so the admin knows a full server restart is required.
+     */
+    fun reloadChromolyConfig(): ReloadOutcome {
+        return try {
+            reloadConfig()
+            val candidate = ChromolyConfig.fromSection(config)
+            val restartKeys = startupConfig.runtime.diffKeys(candidate.runtime)
+
+            // Keep active runtime config pinned to startup values; apply hot-reloadable sections live.
+            activeConfig = candidate.copy(runtime = startupConfig.runtime)
+            val newEpoch = runtime?.advanceEpoch()
+            ReloadOutcome(
+                newEpoch = newEpoch,
+                restartRequiredKeys = restartKeys,
+            )
+        } catch (t: Throwable) {
+            ReloadOutcome(
+                newEpoch = null,
+                restartRequiredKeys = emptyList(),
+                error = t.message ?: t::class.simpleName,
+            )
         }
     }
 
@@ -133,7 +179,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
 
         val rt = runtime
         if (rt != null) {
-            val clean = rt.shutdown(ProtocolConstants.DEFAULT_SHUTDOWN_TIMEOUT_MS)
+            val clean = rt.shutdown(startupConfig.runtime.workerShutdownTimeoutMs)
             if (clean) {
                 NativeLibraryLoader.cleanup(resolvedNative)
                 logger.info(
