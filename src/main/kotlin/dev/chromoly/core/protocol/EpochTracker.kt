@@ -1,4 +1,4 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
 import java.util.concurrent.atomic.AtomicLong
 

@@ -1,6 +1,6 @@
-package dev.chromoly.compute
+package dev.chromoly.core.compute
 
-import dev.chromoly.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolConstants
 import java.lang.foreign.MemorySegment
 import java.util.concurrent.CompletableFuture
 

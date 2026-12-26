@@ -1,10 +1,13 @@
-package dev.chromoly.config
+package dev.chromoly.core.config
 
-import dev.chromoly.protocol.ProtocolConstants
-import org.bukkit.configuration.ConfigurationSection
+import dev.chromoly.core.protocol.ProtocolConstants
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 
 /**
- * Runtime settings allocated once at startup. Changes require a full server restart.
+ * Runtime settings allocated once at startup. Changes require a full restart.
  * SPSC rings remain strictly fixed at startup and are never resized live.
  */
 data class RuntimeConfig(
@@ -136,7 +139,10 @@ data class DiagnosticsConfig(
 }
 
 /**
- * Validated snapshot of `config.yml`.
+ * Validated, platform-agnostic snapshot of `config.yml`.
+ *
+ * Uses a built-in zero-dependency YAML subset parser so `dev.chromoly.core` loads cleanly
+ * on Paper, Velocity, or plain JDK runtimes with no Bukkit/SnakeYAML classes required.
  */
 data class ChromolyConfig(
     val runtime: RuntimeConfig = RuntimeConfig(),
@@ -151,49 +157,169 @@ data class ChromolyConfig(
     }
 
     companion object {
-        fun fromSection(section: ConfigurationSection): ChromolyConfig {
-            val ringSizeMb = if (section.contains("runtime.ring-size-mb")) {
-                section.getInt("runtime.ring-size-mb", RuntimeConfig.DEFAULT_RING_SIZE_MB)
-            } else if (section.contains("runtime.ring-capacity")) {
-                val cap = section.getInt("runtime.ring-capacity", ProtocolConstants.DEFAULT_RING_CAPACITY)
-                val mb = (cap.toLong() * ProtocolConstants.SLOT_SIZE / RuntimeConfig.BYTES_PER_MIB).toInt()
-                mb.coerceAtLeast(1)
-            } else {
-                RuntimeConfig.DEFAULT_RING_SIZE_MB
+        /** Builds a validated [ChromolyConfig] from a flat dotted-key map (e.g., `"runtime.ring-size-mb" -> "4"`). */
+        fun fromMap(values: Map<String, String>): ChromolyConfig {
+            val ringSizeMb = when {
+                values.containsKey("runtime.ring-size-mb") ->
+                    parseInt(values, "runtime.ring-size-mb", RuntimeConfig.DEFAULT_RING_SIZE_MB)
+                values.containsKey("runtime.ring-capacity") -> {
+                    val cap = parseInt(values, "runtime.ring-capacity", ProtocolConstants.DEFAULT_RING_CAPACITY)
+                    val mb = (cap.toLong() * ProtocolConstants.SLOT_SIZE / RuntimeConfig.BYTES_PER_MIB).toInt()
+                    mb.coerceAtLeast(1)
+                }
+                else -> RuntimeConfig.DEFAULT_RING_SIZE_MB
             }
 
             val runtime = RuntimeConfig(
-                slabSizeMb = section.getInt("runtime.slab-size-mb", RuntimeConfig.DEFAULT_SLAB_SIZE_MB),
+                slabSizeMb = parseInt(values, "runtime.slab-size-mb", RuntimeConfig.DEFAULT_SLAB_SIZE_MB),
                 ringSizeMb = ringSizeMb,
-                maxResidentMemoryMb = section.getInt(
+                maxResidentMemoryMb = parseInt(
+                    values,
                     "runtime.max-resident-memory-mb",
                     RuntimeConfig.DEFAULT_MAX_RESIDENT_MEMORY_MB,
                 ),
-                workerShutdownTimeoutMs = section.getLong(
+                workerShutdownTimeoutMs = parseLong(
+                    values,
                     "runtime.worker-shutdown-timeout-ms",
                     RuntimeConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 ),
             )
             val benchmark = BenchmarkSettings(
-                defaultRaysPerTick = section.getInt(
+                defaultRaysPerTick = parseInt(
+                    values,
                     "benchmark.default-rays-per-tick",
                     BenchmarkSettings.DEFAULT_RAYS_PER_TICK,
                 ),
-                defaultTicks = section.getInt(
+                defaultTicks = parseInt(
+                    values,
                     "benchmark.default-ticks",
                     BenchmarkSettings.DEFAULT_TICKS,
                 ),
-                defaultAabbCount = section.getInt(
+                defaultAabbCount = parseInt(
+                    values,
                     "benchmark.default-aabb-count",
                     BenchmarkSettings.DEFAULT_AABB_COUNT,
                 ),
-                gcBeforePhase = section.getBoolean("benchmark.gc-before-phase", true),
+                gcBeforePhase = parseBoolean(values, "benchmark.gc-before-phase", true),
             )
             val diagnostics = DiagnosticsConfig(
-                warnMissingNativeAccess = section.getBoolean("diagnostics.warn-missing-native-access", true),
-                prefix = section.getString("diagnostics.prefix") ?: DiagnosticsConfig.DEFAULT_PREFIX,
+                warnMissingNativeAccess = parseBoolean(values, "diagnostics.warn-missing-native-access", true),
+                prefix = values["diagnostics.prefix"] ?: DiagnosticsConfig.DEFAULT_PREFIX,
             )
             return ChromolyConfig(runtime, benchmark, diagnostics).validate()
+        }
+
+        /** Parses a YAML subset (nested sections, comments, quoted strings, scalars) into dotted keys. */
+        fun parseYaml(yamlText: String): Map<String, String> {
+            val result = LinkedHashMap<String, String>()
+            val sectionStack = ArrayDeque<Pair<Int, String>>()
+
+            for (rawLine in yamlText.lineSequence()) {
+                val stripped = stripYamlComment(rawLine)
+                if (stripped.isBlank()) continue
+
+                val indent = stripped.indexOfFirst { !it.isWhitespace() }
+                if (indent < 0) continue
+                val trimmed = stripped.substring(indent).trimEnd()
+                val colon = trimmed.indexOf(':')
+                if (colon <= 0) continue
+
+                val key = trimmed.substring(0, colon).trim()
+                val rawValue = trimmed.substring(colon + 1).trim()
+
+                while (sectionStack.isNotEmpty() && sectionStack.last().first >= indent) {
+                    sectionStack.removeLast()
+                }
+
+                if (rawValue.isEmpty()) {
+                    sectionStack.addLast(indent to key)
+                } else {
+                    val fullKey = if (sectionStack.isEmpty()) {
+                        key
+                    } else {
+                        sectionStack.joinToString(".") { it.second } + ".$key"
+                    }
+                    result[fullKey] = unquoteYamlValue(rawValue)
+                }
+            }
+            return result
+        }
+
+        /** Loads and validates [ChromolyConfig] directly from YAML text. */
+        fun fromYaml(yamlText: String): ChromolyConfig = fromMap(parseYaml(yamlText))
+
+        /**
+         * Ensures [configFile] exists (copying from [defaultResource] when absent), reads it,
+         * and returns a validated [ChromolyConfig].
+         */
+        fun loadFromFile(
+            configFile: Path,
+            saveDefaultIfMissing: Boolean = true,
+            defaultResource: () -> InputStream? = {
+                ChromolyConfig::class.java.classLoader.getResourceAsStream("config.yml")
+            },
+        ): ChromolyConfig {
+            if (saveDefaultIfMissing && !Files.exists(configFile)) {
+                configFile.parent?.let { Files.createDirectories(it) }
+                defaultResource()?.use { stream ->
+                    Files.copy(stream, configFile)
+                }
+            }
+            if (!Files.exists(configFile)) {
+                return ChromolyConfig()
+            }
+            val text = Files.readString(configFile, StandardCharsets.UTF_8)
+            return fromYaml(text)
+        }
+
+        private fun stripYamlComment(line: String): String {
+            var inSingle = false
+            var inDouble = false
+            for (i in line.indices) {
+                val c = line[i]
+                when {
+                    c == '\'' && !inDouble -> inSingle = !inSingle
+                    c == '"' && !inSingle && (i == 0 || line[i - 1] != '\\') -> inDouble = !inDouble
+                    c == '#' && !inSingle && !inDouble -> return line.substring(0, i)
+                }
+            }
+            return line
+        }
+
+        private fun unquoteYamlValue(value: String): String {
+            if (value.length >= 2) {
+                if (value.startsWith("\"") && value.endsWith("\"")) {
+                    return value.substring(1, value.length - 1)
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                }
+                if (value.startsWith("'") && value.endsWith("'")) {
+                    return value.substring(1, value.length - 1)
+                        .replace("''", "'")
+                }
+            }
+            return value
+        }
+
+        private fun parseInt(map: Map<String, String>, key: String, default: Int): Int {
+            val raw = map[key] ?: return default
+            return raw.toIntOrNull()
+                ?: throw IllegalArgumentException("$key must be an integer (got '$raw')")
+        }
+
+        private fun parseLong(map: Map<String, String>, key: String, default: Long): Long {
+            val raw = map[key] ?: return default
+            return raw.toLongOrNull()
+                ?: throw IllegalArgumentException("$key must be an integer (got '$raw')")
+        }
+
+        private fun parseBoolean(map: Map<String, String>, key: String, default: Boolean): Boolean {
+            val raw = map[key] ?: return default
+            return when (raw.lowercase()) {
+                "true", "yes", "on" -> true
+                "false", "no", "off" -> false
+                else -> throw IllegalArgumentException("$key must be a boolean (got '$raw')")
+            }
         }
     }
 }

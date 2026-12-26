@@ -1,12 +1,6 @@
-package dev.chromoly.commands
+package dev.chromoly.core.compute
 
-import dev.chromoly.compute.BlockFace
-import dev.chromoly.compute.RayHit
-import dev.chromoly.compute.RayInput
-import dev.chromoly.compute.RaycastService
-import dev.chromoly.compute.SlabStagingBuffers
-import dev.chromoly.protocol.ProtocolConstants
-import net.kyori.adventure.text.Component
+import dev.chromoly.core.protocol.ProtocolConstants
 import java.lang.foreign.MemorySegment
 import kotlin.math.ceil
 import kotlin.math.sqrt
@@ -25,7 +19,6 @@ data class EntityBenchmarkConfig(
     val totalSlabTests: Long
         get() = totalRays * entities.toLong()
 
-    /** Returns `true` when the workload is large enough to warrant an amber stall warning. */
     fun isHeavyWorkload(): Boolean =
         totalSlabTests > HEAVY_SLAB_TEST_THRESHOLD ||
             raysPerTick > HEAVY_RAYS_THRESHOLD ||
@@ -64,9 +57,6 @@ data class EntityBenchmarkConfig(
     }
 }
 
-/**
- * Deterministic SplitMix64 PRNG using exact Long arithmetic (zero heap allocations).
- */
 internal class SplitMix64(private var state: Long) {
     fun nextLong(): Long {
         state += -0x61c8864680b583ebL
@@ -76,17 +66,11 @@ internal class SplitMix64(private var state: Long) {
         return z xor (z ushr 31)
     }
 
-    /** Returns a deterministic value in `[0.0, 1.0)` snapped to 1/16 increments. */
     fun nextUnitSixteenths(): Double = ((nextLong() ushr 60) and 0xFL).toDouble() / 16.0
-
-    /** Returns a deterministic integer in `[0, bound)`. */
     fun nextInt(bound: Int): Int = ((nextLong() ushr 33) % bound.toLong()).toInt()
 }
 
-/**
- * Flat SoA (Structure-of-Arrays) snapshot buffer for the pure Kotlin baseline raycaster.
- * Never touches live Bukkit `Entity` instances off-thread.
- */
+/** Flat SoA snapshot buffer for the pure Kotlin baseline raycaster. */
 class EntitySnapshotArrays(val count: Int) {
     val minX = DoubleArray(count)
     val minY = DoubleArray(count)
@@ -98,10 +82,7 @@ class EntitySnapshotArrays(val count: Int) {
     val active = BooleanArray(count)
 }
 
-/**
- * Deterministic seeded moving-entity hitbox simulation stored purely in flat primitive
- * arrays (position, velocity, extents, wrap bounds, active/alive flag).
- */
+/** Deterministic seeded moving-entity hitbox simulation stored purely in flat primitive arrays. */
 class MovingEntitySimulation(
     val entityCount: Int,
     seed: Long = DEFAULT_SEED,
@@ -134,11 +115,10 @@ class MovingEntitySimulation(
 
             halfW[i] = if ((i and 3) == 0) 0.5 else 0.375
             height[i] = if ((i and 1) == 0) 1.75 else 1.5
-            active[i] = (i % 10) != 9 // 90% active, 10% inactive/dead initially
+            active[i] = (i % 10) != 9
         }
     }
 
-    /** Advances all entities one tick, wrapping smoothly inside bounds and cycling alive flags. */
     fun step() {
         tickCounter++
         val spanX = MAX_X - MIN_X
@@ -148,14 +128,12 @@ class MovingEntitySimulation(
             posX[i] = wrap(posX[i] + velX[i], MIN_X, MAX_X, spanX)
             posY[i] = wrap(posY[i] + velY[i], MIN_Y, MAX_Y, spanY)
             posZ[i] = wrap(posZ[i] + velZ[i], MIN_Z, MAX_Z, spanZ)
-            // Deterministically toggle a small subset of entities alive/dead every tick.
             if (((i + tickCounter) % 20) == 0) {
                 active[i] = !active[i]
             }
         }
     }
 
-    /** Packs current entity hitboxes into a flat JVM [EntitySnapshotArrays] buffer. */
     fun snapshotInto(out: EntitySnapshotArrays) {
         for (i in 0 until entityCount) {
             val hw = halfW[i]
@@ -173,15 +151,7 @@ class MovingEntitySimulation(
         }
     }
 
-    /**
-     * Packs current entity hitboxes directly as flat 56-byte `EntityAabb` structs in off-heap
-     * memory via reusable [staging] buffers and a single bulk `MemorySegment.copy` call.
-     */
-    fun packIntoSegment(
-        segment: MemorySegment,
-        baseOffset: Long,
-        staging: SlabStagingBuffers,
-    ) {
+    fun packIntoSegment(segment: MemorySegment, baseOffset: Long, staging: SlabStagingBuffers) {
         staging.copyEntityAabbs(
             entityCount = entityCount,
             posX = posX,
@@ -213,10 +183,7 @@ class MovingEntitySimulation(
     }
 }
 
-/**
- * Pure Kotlin slab raycaster operating over a flat [EntitySnapshotArrays] snapshot.
- * Matches Rust's `raycast_dynamic_entities_single` bit-for-bit.
- */
+/** Pure Kotlin slab raycaster operating over a flat [EntitySnapshotArrays] snapshot. */
 object JvmDynamicEntityRaycaster {
     private const val DOUBLE_EPSILON: Double = 2.220446049250313E-16
 
@@ -373,10 +340,7 @@ object JvmDynamicEntityRaycaster {
     }
 }
 
-/**
- * Aggregate metrics for `/chromoly bench entities`, including Snapshot/Pack Time
- * reported separately from Main-Thread Time and Async Round-Trip Time.
- */
+/** Pure aggregate metrics for `/chromoly bench entities` (no Adventure imports). */
 data class EntityBenchmarkStats(
     val label: String,
     val config: EntityBenchmarkConfig,
@@ -408,59 +372,9 @@ data class EntityBenchmarkStats(
         } else {
             0.0
         }
-
-    fun toCardLines(highlightColor: String, includeSeparateRoundTrip: Boolean): List<Component> {
-        val heapMb = heapDeltaBytes / BenchmarkStats.BYTES_PER_MB
-        val sign = if (heapMb >= 0.0) "+" else ""
-        val mainAvgColor = budgetColor(avgMainBudgetPct)
-        val mainP99Color = budgetColor(p99MainBudgetPct)
-        val rtAvgColor = budgetColor(avgRoundTripBudgetPct)
-        val rtP99Color = budgetColor(p99RoundTripBudgetPct)
-        val s = ChromolyPalette.SLATE
-        val d = ChromolyPalette.DIM
-        val w = ChromolyPalette.WHITE
-
-        val lines = ArrayList<Component>(5)
-        lines.add(ChromolyPalette.render("  <$highlightColor><b>$label</b></$highlightColor>"))
-        lines.add(
-            ChromolyPalette.render(
-                "    <$s>Snapshot/pack:</$s> <$w>${"%.3f".format(avgSnapshotMs)} ms</$w> <$s>avg</$s>" +
-                    " <$d>·</$d> <$w>${"%.3f".format(p99SnapshotMs)} ms</$w> <$s>p99</$s>",
-            ),
-        )
-        lines.add(
-            ChromolyPalette.render(
-                "    <$s>Main-thread:</$s> <$w>${"%.3f".format(avgMainMs)} ms</$w> <$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}% of 50 ms)</$mainAvgColor>" +
-                    " <$d>·</$d> <$w>${"%.3f".format(p99MainMs)} ms</$w> <$s>p99</$s> <$mainP99Color>(${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color>",
-            ),
-        )
-        if (includeSeparateRoundTrip) {
-            lines.add(
-                ChromolyPalette.render(
-                    "    <$s>Round-trip:</$s> <$w>${"%.3f".format(avgRoundTripMs)} ms</$w> <$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}% of 50 ms)</$rtAvgColor>" +
-                        " <$d>·</$d> <$w>${"%.3f".format(p99RoundTripMs)} ms</$w> <$s>p99</$s> <$rtP99Color>(${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color>",
-                ),
-            )
-        }
-        lines.add(
-            ChromolyPalette.render(
-                "    <$s>Memory:</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> <$s>net</$s>" +
-                    " <$d>·</$d> <$w>${"%.3f".format(allocMbPerTick)} MB/tick</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s>",
-            ),
-        )
-        return lines
-    }
-
-    private fun budgetColor(pct: Double): String = when {
-        pct < 25.0 -> ChromolyPalette.EMERALD
-        pct < 80.0 -> ChromolyPalette.WHITE
-        else -> ChromolyPalette.AMBER
-    }
 }
 
-/**
- * Runs deterministic moving-entity hitbox benchmarks for both pure Kotlin and Chromoly Rust.
- */
+/** Pure runner for deterministic moving-entity hitbox benchmarks. */
 object EntityBenchmarkRunner {
     private fun meanAndP99Ms(samplesNanos: LongArray): Triple<Double, Double, Double> {
         var sum = 0.0

@@ -1,51 +1,11 @@
-package dev.chromoly.commands
+package dev.chromoly.core.compute
 
-import dev.chromoly.compute.BlockFace
-import dev.chromoly.compute.RayHit
-import dev.chromoly.compute.RayInput
-import dev.chromoly.compute.RaycastService
-import dev.chromoly.protocol.ProtocolConstants
-import net.kyori.adventure.text.Component
-import net.kyori.adventure.text.minimessage.MiniMessage
+import dev.chromoly.core.protocol.ProtocolConstants
 import kotlin.math.ceil
 import kotlin.math.sqrt
 
 /**
- * Clean, muted Adventure/MiniMessage color palette for Chromoly command output.
- * Avoids neon clutter while keeping headers, labels, values, wins, and warnings scannable.
- */
-object ChromolyPalette {
-    val mm: MiniMessage = MiniMessage.miniMessage()
-
-    const val AQUA: String = "#67e8f9"     // headers / subtle accents
-    const val SLATE: String = "#94a3b8"    // muted gray labels
-    const val DIM: String = "#64748b"      // separators / bullets
-    const val WHITE: String = "#f8fafc"    // crisp values
-    const val EMERALD: String = "#6ee7b7"  // healthy / Chromoly wins
-    const val AMBER: String = "#fcd34d"    // warnings / degraded / restart notice
-    const val RED: String = "#f87171"      // errors / failures
-
-    fun render(template: String): Component = mm.deserialize(template)
-
-    /** Renders a Spark-style card header using the configured MiniMessage [prefix]. */
-    fun header(prefix: String, title: String): Component =
-        render("$prefix <$WHITE><b>$title</b></$WHITE>")
-
-    /** Renders an indented label/value line with optional trailing detail. */
-    fun field(label: String, value: String, valueColor: String = WHITE, indent: String = "  "): Component =
-        render("$indent<$SLATE>$label:</$SLATE> <$valueColor>$value</$valueColor>")
-
-    /** Renders an indented warning/notice line in amber. */
-    fun warn(text: String, indent: String = "  "): Component =
-        render("$indent<$AMBER>$text</$AMBER>")
-
-    /** Renders an indented error line in red. */
-    fun error(text: String, indent: String = "  "): Component =
-        render("$indent<$RED>$text</$RED>")
-}
-
-/**
- * Parameters for `/chromoly bench [raysPerTick] [ticks]`.
+ * Validated parameters for `/chromoly bench rays [raysPerTick] [ticks]`.
  */
 data class BenchmarkConfig(
     val raysPerTick: Int = DEFAULT_RAYS_PER_TICK,
@@ -59,7 +19,6 @@ data class BenchmarkConfig(
         const val MIN_TICKS: Int = 1
         const val MAX_TICKS: Int = 2_000
 
-        /** Validates and returns a [BenchmarkConfig], throwing [IllegalArgumentException] if out of bounds. */
         fun validate(raysPerTick: Int, ticks: Int): BenchmarkConfig {
             require(raysPerTick in MIN_RAYS_PER_TICK..MAX_RAYS_PER_TICK) {
                 "raysPerTick must be between $MIN_RAYS_PER_TICK and $MAX_RAYS_PER_TICK (got $raysPerTick)"
@@ -93,27 +52,21 @@ data class BenchmarkStats(
     val totalRays: Long
         get() = ticks.toLong() * raysPerTick.toLong()
 
-    /** Average main-thread time as a percentage of the 50 ms Paper tick budget. */
     val avgMainBudgetPct: Double
         get() = (avgMainMs / PAPER_TICK_BUDGET_MS) * 100.0
 
-    /** p99 main-thread time as a percentage of the 50 ms Paper tick budget. */
     val p99MainBudgetPct: Double
         get() = (p99MainMs / PAPER_TICK_BUDGET_MS) * 100.0
 
-    /** Average async round-trip time as a percentage of the 50 ms Paper tick budget. */
     val avgRoundTripBudgetPct: Double
         get() = (avgRoundTripMs / PAPER_TICK_BUDGET_MS) * 100.0
 
-    /** p99 async round-trip time as a percentage of the 50 ms Paper tick budget. */
     val p99RoundTripBudgetPct: Double
         get() = (p99RoundTripMs / PAPER_TICK_BUDGET_MS) * 100.0
 
-    /** Estimated allocation rate in MB per tick (`totalPositiveDeltas / ticks`). */
     val allocMbPerTick: Double
         get() = if (ticks > 0) (allocatedBytes / BYTES_PER_MB) / ticks else 0.0
 
-    /** Estimated allocation rate in MB per second (`totalPositiveDeltas / totalSeconds`). */
     val allocMbPerSec: Double
         get() = if (totalDurationMs > 0.0) (allocatedBytes / BYTES_PER_MB) / (totalDurationMs / 1000.0) else 0.0
 
@@ -129,81 +82,13 @@ data class BenchmarkStats(
             "hits=$hits | misses=$misses"
     }
 
-    /** Formats a Spark-style multi-line section for this benchmark backend. */
-    fun toCardLines(highlightColor: String, includeSeparateRoundTrip: Boolean): List<Component> {
-        val heapMb = heapDeltaBytes / BYTES_PER_MB
-        val sign = if (heapMb >= 0.0) "+" else ""
-        val mainAvgColor = budgetColor(avgMainBudgetPct)
-        val mainP99Color = budgetColor(p99MainBudgetPct)
-        val rtAvgColor = budgetColor(avgRoundTripBudgetPct)
-        val rtP99Color = budgetColor(p99RoundTripBudgetPct)
-        val s = ChromolyPalette.SLATE
-        val d = ChromolyPalette.DIM
-        val w = ChromolyPalette.WHITE
-
-        val lines = ArrayList<Component>(4)
-        lines.add(ChromolyPalette.render("  <$highlightColor><b>$label</b></$highlightColor>"))
-        lines.add(
-            ChromolyPalette.render(
-                "    <$s>Main-thread:</$s> <$w>${"%.3f".format(avgMainMs)} ms</$w> <$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}% of 50 ms)</$mainAvgColor>" +
-                    " <$d>·</$d> <$w>${"%.3f".format(p99MainMs)} ms</$w> <$s>p99</$s> <$mainP99Color>(${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color>",
-            ),
-        )
-        if (includeSeparateRoundTrip) {
-            lines.add(
-                ChromolyPalette.render(
-                    "    <$s>Round-trip:</$s> <$w>${"%.3f".format(avgRoundTripMs)} ms</$w> <$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}% of 50 ms)</$rtAvgColor>" +
-                        " <$d>·</$d> <$w>${"%.3f".format(p99RoundTripMs)} ms</$w> <$s>p99</$s> <$rtP99Color>(${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color>",
-                ),
-            )
-        }
-        lines.add(
-            ChromolyPalette.render(
-                "    <$s>Memory:</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> <$s>net</$s>" +
-                    " <$d>·</$d> <$w>${"%.3f".format(allocMbPerTick)} MB/tick</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s>",
-            ),
-        )
-        return lines
-    }
-
-    /** Formats a styled Adventure/MiniMessage summary line (kept for compact rendering/tests). */
-    fun toComponent(highlightColor: String): Component {
-        val heapMb = heapDeltaBytes / BYTES_PER_MB
-        val sign = if (heapMb >= 0.0) "+" else ""
-        val mainAvgColor = budgetColor(avgMainBudgetPct)
-        val mainP99Color = budgetColor(p99MainBudgetPct)
-        val rtAvgColor = budgetColor(avgRoundTripBudgetPct)
-        val rtP99Color = budgetColor(p99RoundTripBudgetPct)
-        val s = ChromolyPalette.SLATE
-        val d = ChromolyPalette.DIM
-        val w = ChromolyPalette.WHITE
-        return ChromolyPalette.render(
-            "<$highlightColor><b>$label</b></$highlightColor> " +
-                "<$s>main</$s> <$w>${"%.3f".format(avgMainMs)}/${"%.3f".format(p99MainMs)} ms</$w> " +
-                "<$mainAvgColor>(${"%.1f".format(avgMainBudgetPct)}%</$mainAvgColor><$s>/</$s><$mainP99Color>${"%.1f".format(p99MainBudgetPct)}%)</$mainP99Color> " +
-                "<$d>·</$d> <$s>rt</$s> <$w>${"%.3f".format(avgRoundTripMs)}/${"%.3f".format(p99RoundTripMs)} ms</$w> " +
-                "<$rtAvgColor>(${"%.1f".format(avgRoundTripBudgetPct)}%</$rtAvgColor><$s>/</$s><$rtP99Color>${"%.1f".format(p99RoundTripBudgetPct)}%)</$rtP99Color> " +
-                "<$d>·</$d> <$s>heap</$s> <$w>${sign}${"%.2f".format(heapMb)} MB</$w> " +
-                "<$d>·</$d> <$s>alloc</$s> <$w>${"%.3f".format(allocMbPerTick)} MB/t</$w> <$s>(${"%.2f".format(allocMbPerSec)} MB/s)</$s> " +
-                "<$d>·</$d> <$s>hits</$s> <$w>$hits</$w>",
-        )
-    }
-
-    private fun budgetColor(pct: Double): String = when {
-        pct < 25.0 -> ChromolyPalette.EMERALD
-        pct < 80.0 -> ChromolyPalette.WHITE
-        else -> ChromolyPalette.AMBER
-    }
-
     companion object {
         const val PAPER_TICK_BUDGET_MS: Double = 50.0
         const val BYTES_PER_MB: Double = 1024.0 * 1024.0
     }
 }
 
-/**
- * Axis-aligned bounding box for the deterministic 512-entity hitbox benchmark scene.
- */
+/** Axis-aligned bounding box for the deterministic 512-entity hitbox benchmark scene. */
 data class Aabb(
     val targetId: Int,
     val minX: Double,
@@ -239,10 +124,6 @@ object JvmAabbScene {
         )
     }
 
-    /**
-     * Tests a single ray against all 512 AABBs using the slab method and returns the closest
-     * intersection (`blockX` stores `targetId`, or `-1` on miss; `face` stores hit normal).
-     */
     fun raycastSingle(input: RayInput, scene: Array<Aabb> = boxes): RayHit {
         val miss = RayHit(
             hitX = 0.0,
@@ -285,7 +166,6 @@ object JvmAabbScene {
             var hitFace = BlockFace.NONE
             var hitBox = true
 
-            // X slab
             if (ndx == 0.0) {
                 if (ox < aabb.minX || ox > aabb.maxX) hitBox = false
             } else {
@@ -307,7 +187,6 @@ object JvmAabbScene {
                 if (tMin > tMax) hitBox = false
             }
 
-            // Y slab
             if (hitBox) {
                 if (ndy == 0.0) {
                     if (oy < aabb.minY || oy > aabb.maxY) hitBox = false
@@ -331,7 +210,6 @@ object JvmAabbScene {
                 }
             }
 
-            // Z slab
             if (hitBox) {
                 if (ndz == 0.0) {
                     if (oz < aabb.minZ || oz > aabb.maxZ) hitBox = false
@@ -390,23 +268,18 @@ object JvmAabbScene {
 }
 
 /**
- * Generates deterministic ray batches aimed across the 512-entity AABB scene and computes
- * average, p99, 50 ms Paper tick-budget %, heap delta, and allocation rate statistics.
+ * Pure platform-agnostic runner for the static 512-AABB raycast benchmark.
  */
 object RaycastBenchmarkRunner {
-    /**
-     * Builds one deterministic ray batch fanned across the 512-AABB entity hitbox grid
-     * (`x in [-40, 40]`, `y in [0, 5]`, `z in [4, 41.5]`), mixing direct hits and misses.
-     */
     fun buildRayBatch(raysPerTick: Int, tickIndex: Int = 0): List<RayInput> {
         val batch = ArrayList<RayInput>(raysPerTick)
         val yShift = (tickIndex % 5) * 0.25
         for (i in 0 until raysPerTick) {
             val col = i % 32
             val gx = (col - 16) * 2.5 + 0.5
-            val offsetX = if ((i and 3) == 3) 1.25 else 0.0 // ~25% clean misses between columns
+            val offsetX = if ((i and 3) == 3) 1.25 else 0.0
             val oy = ((i * 3) % 8) * 0.5 + 0.75 + yShift * 0.5
-            val dz = if ((i and 7) == 7) -1f else 1f // occasional backward ray miss
+            val dz = if ((i and 7) == 7) -1f else 1f
             val tiltX = ((i % 5) - 2) * 0.04f
             batch.add(
                 RayInput(
@@ -438,7 +311,6 @@ object RaycastBenchmarkRunner {
         return Triple(avgMs, p99Ms, totalMs)
     }
 
-    /** Computes mean, nearest-rank p99 (ms), budget percentages, and allocation rate from samples. */
     fun computeStats(
         label: String,
         config: BenchmarkConfig,
@@ -470,17 +342,14 @@ object RaycastBenchmarkRunner {
         )
     }
 
-    /** Returns current approximate used JVM heap bytes (`totalMemory - freeMemory`). */
     fun usedHeapBytes(runtime: Runtime = Runtime.getRuntime()): Long =
         runtime.totalMemory() - runtime.freeMemory()
 
-    /** Runs `System.gc()` before each phase to minimize mid-run G1GC skew on heap metrics. */
     fun runPrePhaseGc() {
         System.gc()
         Thread.yield()
     }
 
-    /** Runs the pure Kotlin main-thread 512-AABB slab intersection baseline benchmark. */
     fun runJvmBaseline(
         config: BenchmarkConfig,
         batches: List<List<RayInput>>,
@@ -523,17 +392,13 @@ object RaycastBenchmarkRunner {
         )
     }
 
-    /**
-     * Runs the Chromoly Rust (FFM + Rayon) 512-AABB slab intersection benchmark, measuring
-     * Main-Thread Time (`submitBatch` + non-empty `drainCompletions`) separately from full
-     * Async Round-Trip Time.
-     */
     fun runRustBenchmark(
         config: BenchmarkConfig,
         batches: List<List<RayInput>>,
         service: RaycastService,
         timeoutPerTickMs: Long = 5_000L,
         gcBeforePhase: Boolean = true,
+        accessWrapper: (() -> Unit) -> Unit = { it() },
     ): BenchmarkStats {
         if (gcBeforePhase) {
             runPrePhaseGc()
@@ -551,12 +416,9 @@ object RaycastBenchmarkRunner {
             val tickHeapBefore = usedHeapBytes()
 
             val tickStart = System.nanoTime()
-            val futures = if (batch.size <= maxPerBatch) {
-                listOf(service.submitBatch(batch, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB))
-            } else {
-                batch.chunked(maxPerBatch).map {
-                    service.submitBatch(it, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB)
-                }
+            lateinit var futures: List<java.util.concurrent.CompletableFuture<List<RayHit>>>
+            accessWrapper {
+                futures = submitChunks(service, batch, maxPerBatch)
             }
             val submitNanos = System.nanoTime() - tickStart
 
@@ -565,7 +427,10 @@ object RaycastBenchmarkRunner {
             var allDone = false
             while (!allDone) {
                 val drainStart = System.nanoTime()
-                val drained = service.drainCompletions()
+                var drained = 0
+                accessWrapper {
+                    drained = service.drainCompletions()
+                }
                 if (drained > 0) {
                     drainWorkNanos += System.nanoTime() - drainStart
                 }
@@ -606,5 +471,17 @@ object RaycastBenchmarkRunner {
             heapDeltaBytes = heapDelta,
             allocatedBytes = allocatedBytes,
         )
+    }
+
+    private fun submitChunks(
+        service: RaycastService,
+        batch: List<RayInput>,
+        maxPerBatch: Int,
+    ) = if (batch.size <= maxPerBatch) {
+        listOf(service.submitBatch(batch, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB))
+    } else {
+        batch.chunked(maxPerBatch).map {
+            service.submitBatch(it, flags = ProtocolConstants.FLAG_SCENE_MULTI_AABB)
+        }
     }
 }

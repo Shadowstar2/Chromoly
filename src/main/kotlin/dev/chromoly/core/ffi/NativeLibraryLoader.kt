@@ -1,4 +1,4 @@
-package dev.chromoly.ffi
+package dev.chromoly.core.ffi
 
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException

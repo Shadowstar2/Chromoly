@@ -1,13 +1,13 @@
-package dev.chromoly.compute
+package dev.chromoly.core.compute
 
-import dev.chromoly.ffi.NativeBridge
-import dev.chromoly.ffi.ResidentMemoryStats
-import dev.chromoly.protocol.EpochTracker
-import dev.chromoly.protocol.FrameHeader
-import dev.chromoly.protocol.PayloadSlab
-import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.RingSlot
-import dev.chromoly.protocol.SpscRing
+import dev.chromoly.core.ffi.NativeBridge
+import dev.chromoly.core.ffi.ResidentMemoryStats
+import dev.chromoly.core.protocol.EpochTracker
+import dev.chromoly.core.protocol.FrameHeader
+import dev.chromoly.core.protocol.PayloadSlab
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.RingSlot
+import dev.chromoly.core.protocol.SpscRing
 import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
 import java.util.concurrent.CompletableFuture

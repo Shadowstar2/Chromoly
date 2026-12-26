@@ -1,6 +1,6 @@
-package dev.chromoly.compute
+package dev.chromoly.core.compute
 
-import dev.chromoly.protocol.ProtocolLayouts
+import dev.chromoly.core.protocol.ProtocolLayouts
 import java.lang.foreign.MemorySegment
 
 /**

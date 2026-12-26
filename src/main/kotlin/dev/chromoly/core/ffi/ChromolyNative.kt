@@ -1,7 +1,7 @@
-package dev.chromoly.ffi
+package dev.chromoly.core.ffi
 
-import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.ProtocolLayouts
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolLayouts
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker

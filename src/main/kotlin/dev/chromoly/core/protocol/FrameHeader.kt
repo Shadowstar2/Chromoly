@@ -1,4 +1,4 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
 /**
  * Kotlin representation of the 32-byte `#[repr(C)] FrameHeader` wire struct.

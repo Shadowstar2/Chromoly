@@ -1,4 +1,4 @@
-package dev.chromoly.ffi
+package dev.chromoly.core.ffi
 
 import java.lang.management.ManagementFactory
 

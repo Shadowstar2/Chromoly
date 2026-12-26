@@ -1,4 +1,4 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
 import java.lang.foreign.MemorySegment
 

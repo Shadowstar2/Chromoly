@@ -1,4 +1,4 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
 /**
  * Shared binary protocol constants mirrored in `rust-core/src/lib.rs`.
