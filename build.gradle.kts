@@ -17,9 +17,10 @@ repositories {
 }
 
 val paperApiVersion: String by project
+val velocityApiVersion: String by project
 val junitVersion: String by project
 
-// Normalized <os>-<arch> identifier matching NativeLibraryLoader.kt
+// Normalized <os>-<arch> identifier matching dev.chromoly.core.ffi.NativeLibraryLoader
 fun detectHostOs(): String {
     val osName = System.getProperty("os.name").lowercase()
     return when {
@@ -67,10 +68,12 @@ val generatedNativesDir = layout.buildDirectory.dir("generated-natives")
 dependencies {
     implementation(kotlin("stdlib"))
     compileOnly("io.papermc.paper:paper-api:$paperApiVersion")
+    compileOnly("com.velocitypowered:velocity-api:$velocityApiVersion")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:$junitVersion")
     testImplementation("io.papermc.paper:paper-api:$paperApiVersion")
+    testImplementation("com.velocitypowered:velocity-api:$velocityApiVersion")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -140,7 +143,7 @@ tasks {
         val props = mapOf("version" to project.version.toString())
         inputs.properties(props)
         filteringCharset = "UTF-8"
-        filesMatching("paper-plugin.yml") {
+        filesMatching(listOf("paper-plugin.yml", "velocity-plugin.json")) {
             expand(props)
         }
     }

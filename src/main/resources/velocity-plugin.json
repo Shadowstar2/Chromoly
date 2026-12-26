@@ -1,0 +1,9 @@
+{
+  "id": "chromoly",
+  "name": "Chromoly",
+  "version": "${version}",
+  "description": "Off-heap Rust-backed SPSC compute bridge for Paper 1.21+ and Velocity 3.x",
+  "authors": ["Shadowstar2"],
+  "dependencies": [],
+  "main": "dev.chromoly.velocity.ChromolyVelocityPlugin"
+}
