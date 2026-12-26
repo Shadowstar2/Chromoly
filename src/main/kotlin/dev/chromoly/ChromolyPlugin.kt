@@ -110,6 +110,7 @@ class ChromolyPlugin : JavaPlugin(), Listener {
                 ringCapacity = startupConfig.runtime.ringCapacity,
                 slabBytes = startupConfig.runtime.slabBytes,
                 maxInFlight = ProtocolConstants.DEFAULT_MAX_IN_FLIGHT,
+                maxResidentBytes = startupConfig.runtime.maxResidentBytes,
             )
             rt.start()
 
@@ -127,7 +128,8 @@ class ChromolyPlugin : JavaPlugin(), Listener {
             val shaNote = resolved.shortSha256?.let { ", sha256=$it" } ?: ""
             logger.info(
                 "Chromoly v$version enabled (slab=${startupConfig.runtime.slabSizeMb}MB, " +
-                    "ring=${startupConfig.runtime.ringCapacity}, source=${resolved.source}$shaNote)",
+                    "rings=${startupConfig.runtime.ringSizeMb}MBx2 [${startupConfig.runtime.ringCapacity} slots], " +
+                    "maxResident=${startupConfig.runtime.maxResidentMemoryMb}MB, source=${resolved.source}$shaNote)",
             )
         } catch (t: Throwable) {
             logger.severe("Failed to initialize Chromoly native bridge from ${resolved.path}: ${t.message}")

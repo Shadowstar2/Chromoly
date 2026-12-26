@@ -1,6 +1,7 @@
 package dev.chromoly.compute
 
 import dev.chromoly.ffi.NativeBridge
+import dev.chromoly.ffi.ResidentMemoryStats
 import dev.chromoly.protocol.EpochTracker
 import dev.chromoly.protocol.FrameHeader
 import dev.chromoly.protocol.PayloadSlab
@@ -16,13 +17,29 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
 
 /**
- * Owns the single process-wide [Arena.ofShared] backing both SPSC rings and the
- * pre-allocated off-heap payload slab, coordinates the Rust worker thread, and
- * enforces `epoch_gen` staleness filtering and ordered teardown.
+ * Snapshot of fixed SPSC command/verdict ring utilization and backpressure counters.
+ */
+data class RingStats(
+    val cmdUsed: Long,
+    val cmdCapacity: Int,
+    val cmdUtilizationPct: Double,
+    val cmdPeakPct: Double,
+    val cplUsed: Long,
+    val cplCapacity: Int,
+    val cplUtilizationPct: Double,
+    val cplPeakPct: Double,
+    val fullRingDrops: Long,
+)
+
+/**
+ * Owns the single process-wide [Arena.ofShared] backing both fixed SPSC rings and the
+ * pre-allocated off-heap payload slab, coordinates the Rust worker thread, tracks ring
+ * utilization and throttled high-water backpressure warnings, and enforces `epoch_gen`
+ * staleness filtering and ordered teardown.
  *
  * Threading invariant (Paper 1.21+):
  * The Paper main tick thread is the sole producer on `cmdRing` and the sole consumer
- * on `cplRing`, draining completions once per tick via [drainCompletions].
+ * on `cplRing`, draining completions non-blockingly once per tick via [drainCompletions].
  */
 class ChromolyRuntime(
     private val bridge: NativeBridge,
@@ -30,6 +47,10 @@ class ChromolyRuntime(
     ringCapacity: Int = ProtocolConstants.DEFAULT_RING_CAPACITY,
     slabBytes: Long = ProtocolConstants.DEFAULT_SLAB_BYTES,
     maxInFlight: Int = ProtocolConstants.DEFAULT_MAX_IN_FLIGHT,
+    val maxResidentBytes: Long = ProtocolConstants.DEFAULT_MAX_RESIDENT_BYTES,
+    private val highUtilizationThreshold: Double = ProtocolConstants.RING_HIGH_UTILIZATION_THRESHOLD,
+    private val warnIntervalNanos: Long = ProtocolConstants.HIGH_UTILIZATION_WARN_INTERVAL_NANOS,
+    private val nanoTimeProvider: () -> Long = System::nanoTime,
 ) {
     private class PendingJob(
         val epochGen: Long,
@@ -51,6 +72,13 @@ class ChromolyRuntime(
 
     private val droppedStaleCount = AtomicLong(0L)
     private val completedCount = AtomicLong(0L)
+    private val fullRingDropCount = AtomicLong(0L)
+    private var peakCmdUtil: Double = 0.0
+    private var peakCplUtil: Double = 0.0
+    private val lastCmdWarnNanos = AtomicLong(Long.MIN_VALUE / 2)
+    private val lastCplWarnNanos = AtomicLong(Long.MIN_VALUE / 2)
+    private val lastFullDropWarnNanos = AtomicLong(Long.MIN_VALUE / 2)
+
     private var nativeHandle: MemorySegment = MemorySegment.NULL
     private var started = false
 
@@ -78,7 +106,7 @@ class ChromolyRuntime(
             "ABI version mismatch: native=$abi, expected=${ProtocolConstants.PROTOCOL_VERSION}"
         }
         bridge.verifyStructSizes()
-        nativeHandle = bridge.start(cmdRing.segment, cplRing.segment, slab.segment)
+        nativeHandle = bridge.start(cmdRing.segment, cplRing.segment, slab.segment, maxResidentBytes)
         started = true
     }
 
@@ -98,7 +126,23 @@ class ChromolyRuntime(
         return newEpoch
     }
 
-    /** Submits a batch command owned by the Paper main tick thread. */
+    /**
+     * Public non-blocking async submit helper returning immediately with a [CompletableFuture].
+     * Never blocks, sleeps, or spins if the command ring or payload slab is full.
+     */
+    fun submitBatchAsync(
+        msgType: Short,
+        flags: Int = 0,
+        itemCount: Int,
+        inputBytes: Int,
+        outputBytes: Int,
+        reserved: Int = 0,
+        writer: (MemorySegment, Long) -> Unit,
+        decoder: (MemorySegment, Long, Int) -> List<RayHit>,
+    ): CompletableFuture<List<RayHit>> =
+        submitBatch(msgType, flags, itemCount, inputBytes, outputBytes, reserved, writer, decoder)
+
+    /** Submits a batch command non-blockingly on the Paper main tick thread. */
     internal fun submitBatch(
         msgType: Short,
         flags: Int = 0,
@@ -153,21 +197,51 @@ class ChromolyRuntime(
         if (!cmdRing.tryPush(slot)) {
             pending.remove(correlationId)
             slab.release(allocation.slotId)
+            val drops = fullRingDropCount.incrementAndGet()
+            peakCmdUtil = 1.0
+            warnThrottled(lastFullDropWarnNanos) {
+                logger.warning(
+                    "Chromoly command SPSC ring is FULL (capacity=${cmdRing.capacity}, totalDrops=$drops); " +
+                        "rejecting submit non-blockingly. Consider increasing runtime.ring-size-mb.",
+                )
+            }
             return CompletableFuture.failedFuture(
                 IllegalStateException("Chromoly command SPSC ring is full"),
             )
+        }
+
+        val cmdUtil = cmdRing.utilization()
+        if (cmdUtil > peakCmdUtil) peakCmdUtil = cmdUtil
+        if (cmdUtil >= highUtilizationThreshold) {
+            warnThrottled(lastCmdWarnNanos) {
+                logger.warning(
+                    "Chromoly command SPSC ring utilization high: ${"%.1f".format(cmdUtil * 100.0)}% " +
+                        "(${cmdRing.size()}/${cmdRing.capacity} slots). Consider increasing runtime.ring-size-mb.",
+                )
+            }
         }
 
         return future
     }
 
     /**
-     * Drains all currently ready completions on the Paper main tick thread.
+     * Drains ready verdicts non-blockingly on the Paper main tick thread.
      * Drops stale completions whose `epoch_gen` no longer matches [epochTracker].
      *
      * Returns the number of completion frames popped from `cplRing`.
      */
     fun drainCompletions(maxFrames: Int = Int.MAX_VALUE): Int {
+        val cplUtilBefore = cplRing.utilization()
+        if (cplUtilBefore > peakCplUtil) peakCplUtil = cplUtilBefore
+        if (cplUtilBefore >= highUtilizationThreshold) {
+            warnThrottled(lastCplWarnNanos) {
+                logger.warning(
+                    "Chromoly verdict SPSC ring utilization high: ${"%.1f".format(cplUtilBefore * 100.0)}% " +
+                        "(${cplRing.size()}/${cplRing.capacity} slots). Consider increasing runtime.ring-size-mb.",
+                )
+            }
+        }
+
         var processed = 0
         while (processed < maxFrames) {
             val slot = cplRing.tryPop() ?: break
@@ -199,9 +273,12 @@ class ChromolyRuntime(
         }
 
         if (slot.status != ProtocolConstants.STATUS_OK) {
-            job.future.completeExceptionally(
-                IllegalStateException("Rust worker returned error status=${slot.status} for correlationId=${header.correlationId}"),
-            )
+            val msg = if (slot.status == ProtocolConstants.STATUS_RESIDENT_LIMIT_EXCEEDED) {
+                "Resident Rust memory cap exceeded (max=${maxResidentBytes / (1024L * 1024L)} MB)"
+            } else {
+                "Rust worker returned error status=${slot.status} for correlationId=${header.correlationId}"
+            }
+            job.future.completeExceptionally(IllegalStateException(msg))
             return
         }
 
@@ -316,6 +393,43 @@ class ChromolyRuntime(
         return true
     }
 
+    /** Returns live utilization and backpressure stats for both fixed SPSC rings. */
+    fun ringStats(): RingStats {
+        val cmdUsed = cmdRing.size()
+        val cplUsed = cplRing.size()
+        val cmdUtil = (cmdUsed.toDouble() / cmdRing.capacity.toDouble()).coerceIn(0.0, 1.0)
+        val cplUtil = (cplUsed.toDouble() / cplRing.capacity.toDouble()).coerceIn(0.0, 1.0)
+        if (cmdUtil > peakCmdUtil) peakCmdUtil = cmdUtil
+        if (cplUtil > peakCplUtil) peakCplUtil = cplUtil
+        return RingStats(
+            cmdUsed = cmdUsed,
+            cmdCapacity = cmdRing.capacity,
+            cmdUtilizationPct = cmdUtil * 100.0,
+            cmdPeakPct = peakCmdUtil * 100.0,
+            cplUsed = cplUsed,
+            cplCapacity = cplRing.capacity,
+            cplUtilizationPct = cplUtil * 100.0,
+            cplPeakPct = peakCplUtil * 100.0,
+            fullRingDrops = fullRingDropCount.get(),
+        )
+    }
+
+    /** Returns live dynamically scaled resident Rust memory stats. */
+    fun residentMemoryStats(): ResidentMemoryStats =
+        if (started && nativeHandle != MemorySegment.NULL) {
+            bridge.residentStats(nativeHandle)
+        } else {
+            ResidentMemoryStats(0L, 0L, maxResidentBytes, 0L)
+        }
+
+    private fun warnThrottled(lastWarnRef: AtomicLong, emit: () -> Unit) {
+        val now = nanoTimeProvider()
+        val last = lastWarnRef.get()
+        if (now - last >= warnIntervalNanos && lastWarnRef.compareAndSet(last, now)) {
+            emit()
+        }
+    }
+
     private fun closeArenaIfOpen() {
         if (arenaClosed.compareAndSet(false, true)) {
             arena.close()
@@ -327,6 +441,8 @@ class ChromolyRuntime(
     fun isShuttingDown(): Boolean = shuttingDown.get()
 
     fun droppedStaleFrames(): Long = droppedStaleCount.get()
+
+    fun fullRingDrops(): Long = fullRingDropCount.get()
 
     fun completedBatches(): Long = completedCount.get()
 

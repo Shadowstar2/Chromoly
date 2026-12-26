@@ -239,6 +239,22 @@ class ChromolyCommand(
         val freeSlots = rt.slab.availableSlots()
         val totalSlots = rt.slab.partitionCount
         val slabColor = if (freeSlots == 0) warn else w
+        val rings = rt.ringStats()
+        val resident = rt.residentMemoryStats()
+        val cmdUtilColor = utilizationColor(rings.cmdUtilizationPct)
+        val cplUtilColor = utilizationColor(rings.cplUtilizationPct)
+        val resUtilColor = utilizationColor(resident.utilizationPct)
+        val mb = 1024.0 * 1024.0
+        val dropNote = if (rings.fullRingDrops > 0L) {
+            " <$d>·</$d> <$warn>${rings.fullRingDrops}</$warn> <$s>full drops</$s>"
+        } else {
+            ""
+        }
+        val rejectNote = if (resident.rejectedAllocs > 0L) {
+            " <$d>·</$d> <$warn>${resident.rejectedAllocs}</$warn> <$s>cap rejects</$s>"
+        } else {
+            ""
+        }
 
         emitCard(
             sender,
@@ -252,15 +268,30 @@ class ChromolyCommand(
                         " <$d>·</$d> <$w>${rt.droppedStaleFrames()}</$w> <$s>stale dropped</$s>",
                 ),
                 ChromolyPalette.render(
-                    "  <$s>Slab:</$s> <$slabColor>$freeSlots/$totalSlots</$slabColor> <$s>partitions free</$s> <$s>(${startupCfg.slabSizeMb} MB)</$s>",
+                    "  <$s>Cmd ring:</$s> <$cmdUtilColor>${"%.1f".format(rings.cmdUtilizationPct)}%</$cmdUtilColor>" +
+                        " <$s>(${rings.cmdUsed}/${rings.cmdCapacity} · peak ${"%.1f".format(rings.cmdPeakPct)}% · ${startupCfg.ringSizeMb} MB)</$s>$dropNote",
                 ),
                 ChromolyPalette.render(
-                    "  <$s>Ring:</$s> <$w>${startupCfg.ringCapacity}</$w> <$s>slots</$s>" +
+                    "  <$s>Verdict ring:</$s> <$cplUtilColor>${"%.1f".format(rings.cplUtilizationPct)}%</$cplUtilColor>" +
+                        " <$s>(${rings.cplUsed}/${rings.cplCapacity} · peak ${"%.1f".format(rings.cplPeakPct)}% · ${startupCfg.ringSizeMb} MB)</$s>",
+                ),
+                ChromolyPalette.render(
+                    "  <$s>Resident RAM:</$s> <$resUtilColor>${"%.2f".format(resident.usedBytes / mb)}</$resUtilColor>" +
+                        "<$s>/${"%.0f".format(resident.capBytes / mb)} MB (peak ${"%.2f".format(resident.peakBytes / mb)} MB)</$s>$rejectNote",
+                ),
+                ChromolyPalette.render(
+                    "  <$s>Slab:</$s> <$slabColor>$freeSlots/$totalSlots</$slabColor> <$s>partitions free</$s> <$s>(${startupCfg.slabSizeMb} MB)</$s>" +
                         " <$d>·</$d> <$s>shutdown timeout</$s> <$w>${startupCfg.workerShutdownTimeoutMs} ms</$w>",
                 ),
                 ChromolyPalette.render("  <$s>Native access:</$s> $accessText"),
             ),
         )
+    }
+
+    private fun utilizationColor(pct: Double): String = when {
+        pct < 50.0 -> ChromolyPalette.EMERALD
+        pct < 80.0 -> ChromolyPalette.WHITE
+        else -> ChromolyPalette.AMBER
     }
 
     private fun handleReload(sender: CommandSender) {

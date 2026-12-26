@@ -113,6 +113,19 @@ class RaycastService(
         )
     }
 
-    /** Convenience helper draining completions on the current tick. */
-    fun drainCompletions(): Int = runtime.drainCompletions()
+    /** Public async alias for non-blocking entity batch submission. */
+    fun submitEntityBatchAsync(
+        rays: List<RayInput>,
+        entityCount: Int,
+        entityWriter: (MemorySegment, Long) -> Unit,
+    ): CompletableFuture<List<RayHit>> = submitEntityBatch(rays, entityCount, entityWriter)
+
+    /** Public async alias for non-blocking ray batch submission. */
+    fun submitBatchAsync(
+        rays: List<RayInput>,
+        flags: Int = 0,
+    ): CompletableFuture<List<RayHit>> = submitBatch(rays, flags)
+
+    /** Convenience helper draining completions non-blockingly on the current tick. */
+    fun drainCompletions(maxFrames: Int = Int.MAX_VALUE): Int = runtime.drainCompletions(maxFrames)
 }

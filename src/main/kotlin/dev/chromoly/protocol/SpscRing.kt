@@ -54,8 +54,12 @@ class SpscRing private constructor(
     fun size(): Long {
         val head = headHandle.getAcquire(segment, ProtocolConstants.RING_HEAD_OFFSET) as Long
         val tail = tailHandle.getAcquire(segment, ProtocolConstants.RING_TAIL_OFFSET) as Long
-        return head - tail
+        return (head - tail).coerceIn(0L, capacityLong)
     }
+
+    /** Returns the current approximate fill ratio in `[0.0, 1.0]`. */
+    fun utilization(): Double =
+        (size().toDouble() / capacityLong.toDouble()).coerceIn(0.0, 1.0)
 
     /** Exposes head index for diagnostics and wrap-around testing. */
     internal fun getHead(): Long =
