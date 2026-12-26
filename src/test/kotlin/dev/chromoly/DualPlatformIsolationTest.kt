@@ -34,7 +34,7 @@ class DualPlatformIsolationTest {
         val velocityText = velocityStream.use { it.readBytes().toString(StandardCharsets.UTF_8) }
         assertTrue(velocityText.contains("\"id\": \"chromoly\""), velocityText)
         assertTrue(velocityText.contains("\"main\": \"dev.chromoly.velocity.ChromolyVelocityPlugin\""), velocityText)
-        assertTrue(velocityText.contains("\"version\": \"1.0.0\""), velocityText)
+        assertTrue(velocityText.contains("\"version\": \"1.1.0\""), velocityText)
         assertTrue(velocityText.contains("\"Shadowstar2\""), velocityText)
     }
 

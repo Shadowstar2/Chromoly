@@ -3,6 +3,15 @@
 All notable changes to Chromoly will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Universal Paper 1.21+ & Velocity 3.x Single JAR:** Added `src/main/resources/velocity-plugin.json` alongside `src/main/resources/paper-plugin.yml` so one drop-in `chromoly-1.1.0.jar` runs cleanly on both Paper 1.21+ (and forks) and Velocity 3.x.
+- **Platform-Agnostic Core (`dev.chromoly.core.*`):** Extracted FFM bridge, `Arena.ofShared()` slab, SPSC rings, `FrameHeader`, `epoch_gen`, `SlabStagingBuffers`, embedded native extractor, built-in zero-dependency YAML-subset config parser, `RaycastService`, benchmark math, and `ChromolyEngine` lifecycle API (`start()`, `reload()`, `shutdown()`, `bumpEpoch()`, `status()`) with zero Bukkit, Paper, Velocity, Adventure, or SnakeYAML imports.
+- **Velocity 3.x Entrypoint (`dev.chromoly.velocity.*`):** `ChromolyVelocityPlugin` initializes on `ProxyInitializeEvent`, runs a 50 ms drain task with synchronized SPSC access, performs bounded `MSG_SHUTDOWN`/`MSG_SHUTDOWN_ACK` shutdown on `ProxyShutdownEvent`, and registers Velocity `BrigadierCommand` for `/chromoly status`, `/chromoly reload`, and `/chromoly bench rays` with matching `chromoly.*` permissions and Spark-style MiniMessage cards.
+- **Paper 1.21+ Entrypoint (`dev.chromoly.paper.*`):** Preserves all existing features (`status`, `reload`, `bench rays`, `bench entities`, `WorldUnloadEvent` epoch bump, granular LuckPerms nodes, and Spark-style MiniMessage cards) on top of `ChromolyEngine`.
+- **Tests:** Added `DualPlatformIsolationTest` covering both descriptors, strict `dev.chromoly.core` import/bytecode isolation, pure-core YAML parsing, and live `ChromolyEngine` lifecycle round-trips.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

@@ -1,6 +1,6 @@
 # Chromoly
 
-Chromoly **v1.0.0** is a **universal single-JAR drop-in** plugin for **Paper 1.21+ (and forks)** and **Velocity 3.x**, backed by an off-heap Rust compute bridge using **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
+Chromoly **v1.1.0** is a **universal single-JAR drop-in** plugin for **Paper 1.21+ (and forks)** and **Velocity 3.x**, backed by an off-heap Rust compute bridge using **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
 
 > **Scope (v1.0.0):** Single JAR containing both `paper-plugin.yml` (`dev.chromoly.paper.ChromolyPaperPlugin`) and `velocity-plugin.json` (`dev.chromoly.velocity.ChromolyVelocityPlugin`). Zero `.java` source files are used. No Folia region-routing abstractions in v1.0.0.
 
@@ -68,12 +68,12 @@ gradle clean build
 
 # 2. Drop the single plugin JAR into your Paper test server
 New-Item -ItemType Directory -Force -Path ".\run\plugins" | Out-Null
-Copy-Item ".\build\libs\chromoly-1.0.0.jar" ".\run\plugins\" -Force
+Copy-Item ".\build\libs\chromoly-1.1.0.jar" ".\run\plugins\" -Force
 ```
 
 > **Tip:** To inspect the embedded native entry inside the JAR:
 > ```powershell
-> jar tf .\build\libs\chromoly-1.0.0.jar | Select-String "natives/"
+> jar tf .\build\libs\chromoly-1.1.0.jar | Select-String "natives/"
 > ```
 
 ### Multi-Arch Native Bundling (Releases)
@@ -98,7 +98,7 @@ You can also place prebuilt binaries directly under `src/main/resources/natives/
 
 ## Starting Paper 1.21+ or Velocity 3.x
 
-Drop the **same single JAR** (`chromoly-1.0.0.jar`) into either Paper's `plugins/` folder or Velocity's `plugins/` folder.
+Drop the **same single JAR** (`chromoly-1.1.0.jar`) into either Paper's `plugins/` folder or Velocity's `plugins/` folder.
 
 Pass `--enable-native-access=ALL-UNNAMED` so Java 21+ does not log restricted-method warnings when calling `Linker.nativeLinker()`. On **Java 21**, also pass `--enable-preview` because FFM (`java.lang.foreign`) was finalized in Java 22 (JEP 454).
 
