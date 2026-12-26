@@ -39,6 +39,9 @@ pub const STATUS_UNKNOWN_MSG_TYPE: u32 = 2;
 pub const STATUS_SLAB_OUT_OF_BOUNDS: u32 = 3;
 pub const STATUS_BAD_ALIGNMENT: u32 = 4;
 pub const STATUS_OUTPUT_TOO_SMALL: u32 = 5;
+pub const STATUS_RESIDENT_LIMIT_EXCEEDED: u32 = 6;
+
+pub const DEFAULT_MAX_RESIDENT_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 
 pub const FACE_NONE: u16 = 0;
 pub const FACE_UP: u16 = 1;
@@ -787,6 +790,132 @@ pub fn raycast_dynamic_entities_batch(
 }
 
 // ---------------------------------------------------------------------------
+// Auto-scaled resident Rust state with configurable hard memory ceiling
+// ---------------------------------------------------------------------------
+
+/// Shared atomic counters exposing resident Rust memory usage to the JVM.
+pub struct ResidentMemoryStats {
+    pub used_bytes: AtomicU64,
+    pub peak_bytes: AtomicU64,
+    pub rejected_allocs: AtomicU64,
+    pub cap_bytes: u64,
+}
+
+impl ResidentMemoryStats {
+    pub fn new(cap_bytes: usize) -> Self {
+        Self {
+            used_bytes: AtomicU64::new(0),
+            peak_bytes: AtomicU64::new(0),
+            rejected_allocs: AtomicU64::new(0),
+            cap_bytes: cap_bytes as u64,
+        }
+    }
+
+    /// Updates accounted bytes atomically and refreshes the high-water peak.
+    pub fn set_used(&self, bytes: usize) {
+        let b = bytes as u64;
+        self.used_bytes.store(b, Ordering::Release);
+        let mut prev = self.peak_bytes.load(Ordering::Relaxed);
+        while b > prev {
+            match self
+                .peak_bytes
+                .compare_exchange_weak(prev, b, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_rejection(&self) {
+        self.rejected_allocs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Dynamically grown resident Rust state (entity/rewind slots & reusable caches)
+/// strictly bounded by `max_bytes`.
+pub struct ResidentStatePool {
+    max_bytes: usize,
+    base_bytes: usize,
+    /// Reusable entity AABB cache scaled dynamically up to `max_bytes`.
+    pub entity_cache: Vec<EntityAabb>,
+    stats: Arc<ResidentMemoryStats>,
+}
+
+impl ResidentStatePool {
+    pub fn new(max_bytes: usize, stats: Arc<ResidentMemoryStats>) -> Self {
+        // Account for the deterministic static 512-AABB scene once loaded.
+        let base_bytes = AABB_SCENE_COUNT * size_of::<Aabb>();
+        let clamped_base = base_bytes.min(max_bytes);
+        stats.set_used(clamped_base);
+        Self {
+            max_bytes,
+            base_bytes: clamped_base,
+            entity_cache: Vec::new(),
+            stats,
+        }
+    }
+
+    #[inline]
+    pub fn current_bytes(&self) -> usize {
+        self.base_bytes
+            .saturating_add(self.entity_cache.capacity().saturating_mul(size_of::<EntityAabb>()))
+    }
+
+    /// Copies `entities` into the reusable resident `Vec`, growing dynamically only if
+    /// doing so stays within `max_bytes`. Returns `false` if the hard ceiling would be exceeded.
+    pub fn stage_entities(&mut self, entities: &[EntityAabb]) -> bool {
+        let needed = entities.len();
+        if needed > self.entity_cache.capacity() {
+            let growth_items = needed.next_power_of_two().max(needed);
+            let target_bytes = match growth_items.checked_mul(size_of::<EntityAabb>()) {
+                Some(b) => match self.base_bytes.checked_add(b) {
+                    Some(total) => total,
+                    None => {
+                        self.stats.record_rejection();
+                        return false;
+                    }
+                },
+                None => {
+                    self.stats.record_rejection();
+                    return false;
+                }
+            };
+
+            let effective_cap = if target_bytes <= self.max_bytes {
+                growth_items
+            } else {
+                // Fall back to exact count if power-of-two rounding exceeded the ceiling.
+                let exact_bytes = match needed
+                    .checked_mul(size_of::<EntityAabb>())
+                    .and_then(|b| self.base_bytes.checked_add(b))
+                {
+                    Some(total) if total <= self.max_bytes => total,
+                    _ => {
+                        self.stats.record_rejection();
+                        return false;
+                    }
+                };
+                let _ = exact_bytes;
+                needed
+            };
+
+            let additional = effective_cap.saturating_sub(self.entity_cache.len());
+            if self.entity_cache.try_reserve_exact(additional).is_err() {
+                self.stats.record_rejection();
+                return false;
+            }
+        }
+
+        self.entity_cache.clear();
+        self.entity_cache.extend_from_slice(entities);
+        self.stats.set_used(self.current_bytes());
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Worker loop & runtime lifecycle
 // ---------------------------------------------------------------------------
 
@@ -834,6 +963,7 @@ impl ExitState {
 pub struct ChromolyRuntime {
     stop_hint: Arc<AtomicBool>,
     exit_state: Arc<ExitState>,
+    resident_stats: Arc<ResidentMemoryStats>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -930,7 +1060,11 @@ fn handle_batch_raycast(req: &RingSlot, slab: &SlabView) -> RingSlot {
     )
 }
 
-fn handle_batch_raycast_entities(req: &RingSlot, slab: &SlabView) -> RingSlot {
+fn handle_batch_raycast_entities(
+    req: &RingSlot,
+    slab: &SlabView,
+    resident: &mut ResidentStatePool,
+) -> RingSlot {
     let ray_count = req.item_count as usize;
     let entity_count = req.reserved as usize;
 
@@ -998,7 +1132,11 @@ fn handle_batch_raycast_entities(req: &RingSlot, slab: &SlabView) -> RingSlot {
         return build_result_slot(req, MSG_RESULT, STATUS_BAD_ALIGNMENT, 0, 0);
     };
 
-    raycast_dynamic_entities_batch(inputs, entities, outputs);
+    if !resident.stage_entities(entities) {
+        return build_result_slot(req, MSG_RESULT, STATUS_RESIDENT_LIMIT_EXCEEDED, 0, 0);
+    }
+
+    raycast_dynamic_entities_batch(inputs, &resident.entity_cache, outputs);
 
     build_result_slot(
         req,
@@ -1009,7 +1147,13 @@ fn handle_batch_raycast_entities(req: &RingSlot, slab: &SlabView) -> RingSlot {
     )
 }
 
-fn worker_loop(cmd_ring: SpscRingView, cpl_ring: SpscRingView, slab: SlabView, exit_state: Arc<ExitState>) {
+fn worker_loop(
+    cmd_ring: SpscRingView,
+    cpl_ring: SpscRingView,
+    slab: SlabView,
+    mut resident: ResidentStatePool,
+    exit_state: Arc<ExitState>,
+) {
     let mut idle_iters = 0u32;
 
     loop {
@@ -1029,7 +1173,7 @@ fn worker_loop(cmd_ring: SpscRingView, cpl_ring: SpscRingView, slab: SlabView, e
                         cpl_ring.push_blocking(&result);
                     }
                     MSG_BATCH_RAYCAST_ENTITIES => {
-                        let result = handle_batch_raycast_entities(&slot, &slab);
+                        let result = handle_batch_raycast_entities(&slot, &slab, &mut resident);
                         cpl_ring.push_blocking(&result);
                     }
                     MSG_SHUTDOWN => {
@@ -1093,9 +1237,8 @@ pub unsafe extern "C" fn chromoly_struct_sizes(
     0
 }
 
-/// Starts the single Chromoly Rust worker thread attached to the shared FFM memory regions.
-///
-/// Returns an opaque handle to `ChromolyRuntime` on success, or null if validation fails.
+/// Starts the single Chromoly Rust worker thread attached to the shared FFM memory regions,
+/// using [DEFAULT_MAX_RESIDENT_BYTES] (128 MiB) as the hard cap for dynamic Rust state.
 ///
 /// # Safety
 /// `cmd_ring`, `cpl_ring`, and `slab` must point to live, 64-byte-aligned off-heap memory
@@ -1108,6 +1251,33 @@ pub unsafe extern "C" fn chromoly_start(
     cpl_ring_len: usize,
     slab: *mut u8,
     slab_len: usize,
+) -> *mut ChromolyRuntime {
+    chromoly_start_with_config(
+        cmd_ring,
+        cmd_ring_len,
+        cpl_ring,
+        cpl_ring_len,
+        slab,
+        slab_len,
+        DEFAULT_MAX_RESIDENT_BYTES as u64,
+    )
+}
+
+/// Starts the Chromoly Rust worker thread with an explicit hard cap (in bytes) on
+/// dynamically grown resident Rust state (entity caches, rewind slots, etc.).
+///
+/// # Safety
+/// `cmd_ring`, `cpl_ring`, and `slab` must point to live, 64-byte-aligned off-heap memory
+/// regions backed by a shared `Arena` that stays open until `chromoly_join` returns `0`.
+#[no_mangle]
+pub unsafe extern "C" fn chromoly_start_with_config(
+    cmd_ring: *mut u8,
+    cmd_ring_len: usize,
+    cpl_ring: *mut u8,
+    cpl_ring_len: usize,
+    slab: *mut u8,
+    slab_len: usize,
+    max_resident_bytes: u64,
 ) -> *mut ChromolyRuntime {
     if slab.is_null() || (slab as usize) % CACHE_LINE_SIZE != 0 {
         return ptr::null_mut();
@@ -1125,6 +1295,14 @@ pub unsafe extern "C" fn chromoly_start(
         len: slab_len,
     };
 
+    let cap = if max_resident_bytes == 0 {
+        DEFAULT_MAX_RESIDENT_BYTES
+    } else {
+        max_resident_bytes as usize
+    };
+    let resident_stats = Arc::new(ResidentMemoryStats::new(cap));
+    let resident_pool = ResidentStatePool::new(cap, Arc::clone(&resident_stats));
+
     let exit_state = Arc::new(ExitState::new());
     let exit_for_thread = Arc::clone(&exit_state);
     let stop_hint = Arc::new(AtomicBool::new(false));
@@ -1132,7 +1310,7 @@ pub unsafe extern "C" fn chromoly_start(
     let spawned = thread::Builder::new()
         .name("chromoly-rust-worker".to_string())
         .spawn(move || {
-            worker_loop(cmd_view, cpl_view, slab_view, exit_for_thread);
+            worker_loop(cmd_view, cpl_view, slab_view, resident_pool, exit_for_thread);
         });
 
     let Ok(worker) = spawned else {
@@ -1142,8 +1320,38 @@ pub unsafe extern "C" fn chromoly_start(
     Box::into_raw(Box::new(ChromolyRuntime {
         stop_hint,
         exit_state,
+        resident_stats,
         worker: Some(worker),
     }))
+}
+
+/// Reads resident Rust memory usage counters (`used`, `peak`, `cap`, `rejected_allocs`).
+/// Returns `0` on success or `-1` if `handle` or any output pointer is null.
+///
+/// # Safety
+/// `handle` must be a valid live pointer returned by `chromoly_start` / `chromoly_start_with_config`.
+#[no_mangle]
+pub unsafe extern "C" fn chromoly_resident_stats(
+    handle: *const ChromolyRuntime,
+    out_used: *mut u64,
+    out_peak: *mut u64,
+    out_cap: *mut u64,
+    out_rejected: *mut u64,
+) -> i32 {
+    if handle.is_null()
+        || out_used.is_null()
+        || out_peak.is_null()
+        || out_cap.is_null()
+        || out_rejected.is_null()
+    {
+        return -1;
+    }
+    let stats = &(*handle).resident_stats;
+    ptr::write(out_used, stats.used_bytes.load(Ordering::Acquire));
+    ptr::write(out_peak, stats.peak_bytes.load(Ordering::Acquire));
+    ptr::write(out_cap, stats.cap_bytes);
+    ptr::write(out_rejected, stats.rejected_allocs.load(Ordering::Acquire));
+    0
 }
 
 /// Waits up to `timeout_ms` for the worker thread to exit after `MSG_SHUTDOWN`,
@@ -1204,6 +1412,36 @@ mod tests {
         buf[6..8].copy_from_slice(&(SLOT_SIZE as u16).to_le_bytes());
         buf[8..12].copy_from_slice(&capacity.to_le_bytes());
         buf[12..16].copy_from_slice(&(capacity - 1).to_le_bytes());
+    }
+
+    #[test]
+    fn resident_pool_grows_dynamically_and_enforces_hard_cap() {
+        let base_bytes = AABB_SCENE_COUNT * size_of::<Aabb>();
+        // Allow room for exactly 2 EntityAabb structs above the static scene base.
+        let cap = base_bytes + 2 * size_of::<EntityAabb>();
+        let stats = Arc::new(ResidentMemoryStats::new(cap));
+        let mut pool = ResidentStatePool::new(cap, Arc::clone(&stats));
+
+        let e = EntityAabb {
+            min_x: 0.0,
+            min_y: 0.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 1.0,
+            max_z: 1.0,
+            target_id: 1,
+            active: 1,
+            reserved: [0; 3],
+        };
+
+        assert!(pool.stage_entities(&[e, e]));
+        assert!(stats.used_bytes.load(Ordering::Acquire) <= cap as u64);
+        assert_eq!(stats.rejected_allocs.load(Ordering::Acquire), 0);
+
+        // Exceeding hard cap rejects cleanly without panicking or growing past cap.
+        assert!(!pool.stage_entities(&[e, e, e]));
+        assert_eq!(stats.rejected_allocs.load(Ordering::Acquire), 1);
+        assert!(stats.peak_bytes.load(Ordering::Acquire) <= cap as u64);
     }
 
     #[test]
