@@ -29,8 +29,12 @@ class EpochRejectionAndShutdownTest {
             )
         }
 
-        override fun start(cmdRing: MemorySegment, cplRing: MemorySegment, slab: MemorySegment): MemorySegment =
-            MemorySegment.ofAddress(0x1234L)
+        override fun start(
+            cmdRing: MemorySegment,
+            cplRing: MemorySegment,
+            slab: MemorySegment,
+            maxResidentBytes: Long,
+        ): MemorySegment = MemorySegment.ofAddress(0x1234L)
 
         override fun join(handle: MemorySegment, timeoutMs: Long): Int {
             joinCalled = true

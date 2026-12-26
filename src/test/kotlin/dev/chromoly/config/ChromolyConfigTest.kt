@@ -26,7 +26,10 @@ class ChromolyConfigTest {
         val cfg = ChromolyConfig.fromSection(yaml)
 
         assertEquals(16, cfg.runtime.slabSizeMb)
-        assertEquals(4096, cfg.runtime.ringCapacity)
+        assertEquals(4, cfg.runtime.ringSizeMb)
+        assertEquals(65_536, cfg.runtime.ringCapacity)
+        assertEquals(128, cfg.runtime.maxResidentMemoryMb)
+        assertEquals(128L * 1024L * 1024L, cfg.runtime.maxResidentBytes)
         assertEquals(2000L, cfg.runtime.workerShutdownTimeoutMs)
         assertEquals(16L * 1024L * 1024L, cfg.runtime.slabBytes)
 
@@ -43,40 +46,61 @@ class ChromolyConfigTest {
     }
 
     @Test
-    fun `runtime validation enforces power-of-two ring capacity and safe bounds`() {
-        assertTrue(RuntimeConfig.isPowerOfTwo(16))
-        assertTrue(RuntimeConfig.isPowerOfTwo(1024))
-        assertTrue(RuntimeConfig.isPowerOfTwo(4096))
-        assertFalse(RuntimeConfig.isPowerOfTwo(0))
-        assertFalse(RuntimeConfig.isPowerOfTwo(-8))
-        assertFalse(RuntimeConfig.isPowerOfTwo(1000))
-        assertFalse(RuntimeConfig.isPowerOfTwo(3000))
+    fun `legacy ring-capacity key maps cleanly to ring-size-mb`() {
+        val yaml = YamlConfiguration()
+        yaml.set("runtime.ring-capacity", 131_072) // 8 MiB
+        val cfg = ChromolyConfig.fromSection(yaml)
+        assertEquals(8, cfg.runtime.ringSizeMb)
+        assertEquals(131_072, cfg.runtime.ringCapacity)
+    }
 
-        assertThrows<IllegalArgumentException> { RuntimeConfig(ringCapacity = 3000).validate() }
-        assertThrows<IllegalArgumentException> { RuntimeConfig(ringCapacity = 8).validate() }
+    @Test
+    fun `runtime validation enforces power-of-two ring size and safe bounds`() {
+        assertTrue(RuntimeConfig.isPowerOfTwo(1))
+        assertTrue(RuntimeConfig.isPowerOfTwo(4))
+        assertTrue(RuntimeConfig.isPowerOfTwo(64))
+        assertFalse(RuntimeConfig.isPowerOfTwo(0))
+        assertFalse(RuntimeConfig.isPowerOfTwo(-4))
+        assertFalse(RuntimeConfig.isPowerOfTwo(3))
+        assertFalse(RuntimeConfig.isPowerOfTwo(6))
+
+        assertThrows<IllegalArgumentException> { RuntimeConfig(ringSizeMb = 3).validate() }
+        assertThrows<IllegalArgumentException> { RuntimeConfig(ringSizeMb = 128).validate() }
         assertThrows<IllegalArgumentException> { RuntimeConfig(slabSizeMb = 0).validate() }
+        assertThrows<IllegalArgumentException> { RuntimeConfig(maxResidentMemoryMb = 0).validate() }
+        assertThrows<IllegalArgumentException> { RuntimeConfig(maxResidentMemoryMb = 32_768).validate() }
         assertThrows<IllegalArgumentException> { RuntimeConfig(workerShutdownTimeoutMs = 50L).validate() }
         assertThrows<IllegalArgumentException> { DiagnosticsConfig(prefix = "   ").validate() }
     }
 
     @Test
     fun `restart-required diff detection ignores hot-reloadable fields and flags runtime changes`() {
-        val startup = RuntimeConfig(slabSizeMb = 16, ringCapacity = 4096, workerShutdownTimeoutMs = 2000L)
-        val unchanged = RuntimeConfig(slabSizeMb = 16, ringCapacity = 4096, workerShutdownTimeoutMs = 2000L)
-        assertTrue(startup.diffKeys(unchanged).isEmpty())
+        val startup = RuntimeConfig(
+            slabSizeMb = 16,
+            ringSizeMb = 4,
+            maxResidentMemoryMb = 128,
+            workerShutdownTimeoutMs = 2000L,
+        )
+        assertTrue(startup.diffKeys(startup.copy()).isEmpty())
 
-        val changedAll = RuntimeConfig(slabSizeMb = 32, ringCapacity = 8192, workerShutdownTimeoutMs = 5000L)
+        val changedAll = RuntimeConfig(
+            slabSizeMb = 32,
+            ringSizeMb = 8,
+            maxResidentMemoryMb = 256,
+            workerShutdownTimeoutMs = 5000L,
+        )
         assertEquals(
             listOf(
                 "runtime.slab-size-mb",
-                "runtime.ring-capacity",
+                "runtime.ring-size-mb",
+                "runtime.max-resident-memory-mb",
                 "runtime.worker-shutdown-timeout-ms",
             ),
             startup.diffKeys(changedAll),
         )
 
-        val changedRingOnly = startup.copy(ringCapacity = 2048)
-        assertEquals(listOf("runtime.ring-capacity"), startup.diffKeys(changedRingOnly))
+        val changedRingOnly = startup.copy(ringSizeMb = 8)
+        assertEquals(listOf("runtime.ring-size-mb"), startup.diffKeys(changedRingOnly))
     }
 
     @Test
