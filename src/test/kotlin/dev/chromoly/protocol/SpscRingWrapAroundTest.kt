@@ -1,4 +1,4 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
 import org.junit.jupiter.api.Test
 import java.lang.foreign.Arena

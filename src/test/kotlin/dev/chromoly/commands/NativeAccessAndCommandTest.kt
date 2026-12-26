@@ -1,13 +1,17 @@
-package dev.chromoly.commands
+package dev.chromoly.core.commands
 
-import dev.chromoly.compute.BlockFace
-import dev.chromoly.compute.ChromolyRuntime
-import dev.chromoly.compute.RayInput
-import dev.chromoly.compute.RaycastService
-import dev.chromoly.ffi.ChromolyNative
-import dev.chromoly.ffi.NativeAccessCheck
-import dev.chromoly.ffi.NativeLibraryLoader
-import dev.chromoly.protocol.ProtocolConstants
+import dev.chromoly.core.compute.BenchmarkConfig
+import dev.chromoly.core.compute.BlockFace
+import dev.chromoly.core.compute.ChromolyRuntime
+import dev.chromoly.core.compute.JvmAabbScene
+import dev.chromoly.core.compute.RayInput
+import dev.chromoly.core.compute.RaycastBenchmarkRunner
+import dev.chromoly.core.compute.RaycastService
+import dev.chromoly.core.ffi.ChromolyNative
+import dev.chromoly.core.ffi.NativeAccessCheck
+import dev.chromoly.core.ffi.NativeLibraryLoader
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.paper.PaperCardFormatter
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -82,12 +86,12 @@ class NativeAccessAndCommandTest {
         assertTrue(formatted.contains("heap=+2.00 MB"), formatted)
         assertTrue(formatted.contains("alloc=0.100 MB/tick (1.98 MB/s)"), formatted)
 
-        val componentText = PlainTextComponentSerializer.plainText()
-            .serialize(stats.toComponent(ChromolyPalette.EMERALD))
-        assertTrue(componentText.contains("Test"), componentText)
-        assertTrue(componentText.contains("25.250/49.500 ms"), componentText)
-        assertTrue(componentText.contains("50.500/99.000 ms"), componentText)
-        assertTrue(componentText.contains("0.100 MB/t"), componentText)
+        val allCard = PaperCardFormatter.benchmarkLines(stats, PaperCardFormatter.EMERALD, true)
+            .joinToString("\n") { PlainTextComponentSerializer.plainText().serialize(it) }
+        assertTrue(allCard.contains("Test"), allCard)
+        assertTrue(allCard.contains("25.250 ms"), allCard)
+        assertTrue(allCard.contains("50.500 ms"), allCard)
+        assertTrue(allCard.contains("0.100 MB/tick"), allCard)
     }
 
     @Test

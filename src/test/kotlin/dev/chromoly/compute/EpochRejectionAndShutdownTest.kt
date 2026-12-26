@@ -1,10 +1,10 @@
-package dev.chromoly.compute
+package dev.chromoly.core.compute
 
-import dev.chromoly.ffi.NativeBridge
-import dev.chromoly.protocol.FrameHeader
-import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.ProtocolLayouts
-import dev.chromoly.protocol.RingSlot
+import dev.chromoly.core.ffi.NativeBridge
+import dev.chromoly.core.protocol.FrameHeader
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolLayouts
+import dev.chromoly.core.protocol.RingSlot
 import org.junit.jupiter.api.Test
 import java.lang.foreign.MemorySegment
 import kotlin.test.assertEquals

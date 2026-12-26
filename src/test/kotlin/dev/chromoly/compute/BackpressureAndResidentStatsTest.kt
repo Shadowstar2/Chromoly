@@ -1,12 +1,12 @@
-package dev.chromoly.compute
+package dev.chromoly.core.compute
 
-import dev.chromoly.commands.MovingEntitySimulation
-import dev.chromoly.commands.RaycastBenchmarkRunner
-import dev.chromoly.ffi.ChromolyNative
-import dev.chromoly.ffi.NativeBridge
-import dev.chromoly.ffi.NativeLibraryLoader
-import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.ProtocolLayouts
+import dev.chromoly.core.compute.MovingEntitySimulation
+import dev.chromoly.core.compute.RaycastBenchmarkRunner
+import dev.chromoly.core.ffi.ChromolyNative
+import dev.chromoly.core.ffi.NativeBridge
+import dev.chromoly.core.ffi.NativeLibraryLoader
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolLayouts
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.lang.foreign.MemorySegment

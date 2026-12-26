@@ -1,6 +1,6 @@
-package dev.chromoly.ffi
+package dev.chromoly.core.ffi
 
-import dev.chromoly.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolConstants
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files

@@ -1,14 +1,12 @@
-package dev.chromoly.config
+package dev.chromoly.core.config
 
-import dev.chromoly.commands.BenchmarkConfig
-import dev.chromoly.commands.ChromolyCommand
-import dev.chromoly.commands.ChromolyPalette
-import dev.chromoly.commands.RaycastBenchmarkRunner
+import dev.chromoly.core.compute.BenchmarkConfig
+import dev.chromoly.core.compute.RaycastBenchmarkRunner
+import dev.chromoly.paper.ChromolyPaperCommand
+import dev.chromoly.paper.PaperCardFormatter
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
-import org.bukkit.configuration.file.YamlConfiguration
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
-import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -19,11 +17,8 @@ class ChromolyConfigTest {
     fun `bundled config yml parses cleanly with expected defaults`() {
         val stream = javaClass.classLoader.getResourceAsStream("config.yml")
         requireNotNull(stream) { "config.yml missing from test classpath" }
-
-        val yaml = InputStreamReader(stream, StandardCharsets.UTF_8).use { reader ->
-            YamlConfiguration.loadConfiguration(reader)
-        }
-        val cfg = ChromolyConfig.fromSection(yaml)
+        val text = stream.use { it.readBytes().toString(StandardCharsets.UTF_8) }
+        val cfg = ChromolyConfig.fromYaml(text)
 
         assertEquals(16, cfg.runtime.slabSizeMb)
         assertEquals(4, cfg.runtime.ringSizeMb)
@@ -47,9 +42,12 @@ class ChromolyConfigTest {
 
     @Test
     fun `legacy ring-capacity key maps cleanly to ring-size-mb`() {
-        val yaml = YamlConfiguration()
-        yaml.set("runtime.ring-capacity", 131_072) // 8 MiB
-        val cfg = ChromolyConfig.fromSection(yaml)
+        val cfg = ChromolyConfig.fromYaml(
+            """
+            runtime:
+              ring-capacity: 131072 # 8 MiB
+            """.trimIndent(),
+        )
         assertEquals(8, cfg.runtime.ringSizeMb)
         assertEquals(131_072, cfg.runtime.ringCapacity)
     }
@@ -105,12 +103,12 @@ class ChromolyConfigTest {
 
     @Test
     fun `granular command permissions match LuckPerms nodes`() {
-        assertTrue(ChromolyCommand.hasAnyPermission { it == ChromolyCommand.PERM_WILDCARD })
-        assertTrue(ChromolyCommand.hasAnyPermission { it == ChromolyCommand.PERM_STATUS })
-        assertTrue(ChromolyCommand.hasAnyPermission { it == ChromolyCommand.PERM_BENCH })
-        assertTrue(ChromolyCommand.hasAnyPermission { it == ChromolyCommand.PERM_RELOAD })
-        assertFalse(ChromolyCommand.hasAnyPermission { it == "chromoly.other" })
-        assertFalse(ChromolyCommand.hasAnyPermission { false })
+        assertTrue(ChromolyPaperCommand.hasAnyPermission { it == ChromolyPaperCommand.PERM_WILDCARD })
+        assertTrue(ChromolyPaperCommand.hasAnyPermission { it == ChromolyPaperCommand.PERM_STATUS })
+        assertTrue(ChromolyPaperCommand.hasAnyPermission { it == ChromolyPaperCommand.PERM_BENCH })
+        assertTrue(ChromolyPaperCommand.hasAnyPermission { it == ChromolyPaperCommand.PERM_RELOAD })
+        assertFalse(ChromolyPaperCommand.hasAnyPermission { it == "chromoly.other" })
+        assertFalse(ChromolyPaperCommand.hasAnyPermission { false })
     }
 
     @Test
@@ -126,7 +124,7 @@ class ChromolyConfigTest {
             allocatedBytes = 1024L * 1024L,
         )
         val plain = PlainTextComponentSerializer.plainText()
-        val lines = stats.toCardLines(ChromolyPalette.EMERALD, includeSeparateRoundTrip = true)
+        val lines = PaperCardFormatter.benchmarkLines(stats, PaperCardFormatter.EMERALD, includeSeparateRoundTrip = true)
             .map { plain.serialize(it) }
 
         assertEquals(4, lines.size)

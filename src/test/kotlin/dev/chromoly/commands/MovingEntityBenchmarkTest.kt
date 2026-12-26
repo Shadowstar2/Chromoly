@@ -1,11 +1,18 @@
-package dev.chromoly.commands
+package dev.chromoly.core.commands
 
-import dev.chromoly.compute.ChromolyRuntime
-import dev.chromoly.compute.RaycastService
-import dev.chromoly.ffi.ChromolyNative
-import dev.chromoly.ffi.NativeLibraryLoader
-import dev.chromoly.protocol.ProtocolConstants
-import dev.chromoly.protocol.ProtocolLayouts
+import dev.chromoly.core.compute.ChromolyRuntime
+import dev.chromoly.core.compute.EntityBenchmarkConfig
+import dev.chromoly.core.compute.EntityBenchmarkRunner
+import dev.chromoly.core.compute.EntitySnapshotArrays
+import dev.chromoly.core.compute.JvmDynamicEntityRaycaster
+import dev.chromoly.core.compute.MovingEntitySimulation
+import dev.chromoly.core.compute.RaycastBenchmarkRunner
+import dev.chromoly.core.compute.RaycastService
+import dev.chromoly.core.ffi.ChromolyNative
+import dev.chromoly.core.ffi.NativeLibraryLoader
+import dev.chromoly.core.protocol.ProtocolConstants
+import dev.chromoly.core.protocol.ProtocolLayouts
+import dev.chromoly.paper.PaperCardFormatter
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -117,8 +124,11 @@ class MovingEntityBenchmarkTest {
         assertTrue(abs(stats.allocMbPerTick - 0.1) < 1e-6)
 
         val plain = PlainTextComponentSerializer.plainText()
-        val lines = stats.toCardLines(ChromolyPalette.EMERALD, includeSeparateRoundTrip = true)
-            .map { plain.serialize(it) }
+        val lines = dev.chromoly.paper.PaperCardFormatter.entityBenchmarkLines(
+            stats,
+            dev.chromoly.paper.PaperCardFormatter.EMERALD,
+            includeSeparateRoundTrip = true,
+        ).map { plain.serialize(it) }
         assertEquals(5, lines.size)
         assertTrue(lines[1].contains("Snapshot/pack:"))
         assertTrue(lines[2].contains("Main-thread:"))

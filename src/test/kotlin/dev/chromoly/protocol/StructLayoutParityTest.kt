@@ -1,12 +1,12 @@
-package dev.chromoly.protocol
+package dev.chromoly.core.protocol
 
-import dev.chromoly.compute.BlockFace
-import dev.chromoly.compute.ChromolyRuntime
-import dev.chromoly.compute.RayHit
-import dev.chromoly.compute.RayInput
-import dev.chromoly.compute.RaycastService
-import dev.chromoly.ffi.ChromolyNative
-import dev.chromoly.ffi.NativeLibraryLoader
+import dev.chromoly.core.compute.BlockFace
+import dev.chromoly.core.compute.ChromolyRuntime
+import dev.chromoly.core.compute.RayHit
+import dev.chromoly.core.compute.RayInput
+import dev.chromoly.core.compute.RaycastService
+import dev.chromoly.core.ffi.ChromolyNative
+import dev.chromoly.core.ffi.NativeLibraryLoader
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.lang.foreign.Arena
