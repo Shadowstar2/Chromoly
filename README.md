@@ -1,10 +1,15 @@
 # Chromoly
 
-Chromoly **v1.0.0** is a **single-JAR drop-in** Paper 1.21+ plugin backed by an off-heap Rust compute bridge using **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
+Chromoly **v1.0.0** is a **universal single-JAR drop-in** plugin for **Paper 1.21+ (and forks)** and **Velocity 3.x**, backed by an off-heap Rust compute bridge using **Kotlin 2.1**, Java **FFM** (`java.lang.foreign`), and **Rust** (`bytemuck` + `rayon`).
 
-> **Scope (v1.0.0):** Paper 1.21+ only. Folia support and region-routing abstractions are intentionally out of scope for v1.0.0. Zero `.java` source files are used.
+> **Scope (v1.0.0):** Single JAR containing both `paper-plugin.yml` (`dev.chromoly.paper.ChromolyPaperPlugin`) and `velocity-plugin.json` (`dev.chromoly.velocity.ChromolyVelocityPlugin`). Zero `.java` source files are used. No Folia region-routing abstractions in v1.0.0.
 
 ## Architecture Overview
+
+- **Platform Isolation:**
+  - `dev.chromoly.core.*` — pure Kotlin/JDK/FFM engine (rings, slab, protocol, `epoch_gen`, native extractor, YAML-subset config parser, `RaycastService`, benchmark math, and `ChromolyEngine`) with **zero** Bukkit, Paper, Velocity, Adventure, or SnakeYAML imports.
+  - `dev.chromoly.paper.*` — Paper 1.21+ entrypoint, `WorldUnloadEvent` epoch hook, Brigadier commands (`status`, `reload`, `bench rays`, `bench entities`), and MiniMessage cards.
+  - `dev.chromoly.velocity.*` — Velocity 3.x entrypoint (`ProxyInitializeEvent` / `ProxyShutdownEvent`), 50 ms drain task with SPSC executor synchronization, Brigadier commands (`status`, `reload`, `bench rays`), and MiniMessage cards.
 
 - **Single-JAR Distribution:** Gradle automatically compiles `rust-core` (`cargo build --release`) and embeds the platform `cdylib` inside the Shadow JAR under `natives/<os>-<arch>/`. At runtime, `ChromolyPlugin` extracts the matching binary to `plugins/Chromoly/natives/<os>-<arch>/<stem>-<version>-<sha256_16>.<ext>`, verifies its SHA-256 hash, prunes older extracted versions (best-effort), and loads it via FFM `SymbolLookup.libraryLookup`.
 - **Memory & FFM:** A single process-wide `Arena.ofShared()` allocation backs both SPSC ring buffers and a pre-allocated off-heap payload slab, accessed via Kotlin FFM (`MemorySegment`, `ValueLayout`, `VarHandle`, `Linker`).
@@ -91,24 +96,26 @@ To produce a universal release JAR containing binaries built across multiple OS/
 
 You can also place prebuilt binaries directly under `src/main/resources/natives/<os>-<arch>/` (ignored by Git via `.gitignore` rules on `*.dll`, `*.so`, `*.dylib`).
 
-## Starting Paper 1.21+
+## Starting Paper 1.21+ or Velocity 3.x
+
+Drop the **same single JAR** (`chromoly-1.0.0.jar`) into either Paper's `plugins/` folder or Velocity's `plugins/` folder.
 
 Pass `--enable-native-access=ALL-UNNAMED` so Java 21+ does not log restricted-method warnings when calling `Linker.nativeLinker()`. On **Java 21**, also pass `--enable-preview` because FFM (`java.lang.foreign`) was finalized in Java 22 (JEP 454).
 
-Use the included PowerShell launcher (which adds `--enable-preview` automatically when Java 21 is detected):
+Use the included PowerShell launcher for Paper (which adds `--enable-preview` automatically when Java 21 is detected):
 
 ```powershell
 .\run-paper.ps1 -ServerDir ".\run" -PaperJar "paper-1.21.jar" -Memory "2G"
 ```
 
-Or launch manually:
+Or launch manually (Paper or Velocity):
 
 ```powershell
 # Java 21
 java -Xms2G -Xmx2G --enable-preview --enable-native-access=ALL-UNNAMED -jar paper-1.21.jar --nogui
 
-# Java 22+
-java -Xms2G -Xmx2G --enable-native-access=ALL-UNNAMED -jar paper-1.21.jar --nogui
+# Java 22+ (Paper or Velocity)
+java -Xms2G -Xmx2G --enable-native-access=ALL-UNNAMED -jar velocity-3.4.0.jar
 ```
 
 #### `JDK_JAVA_OPTIONS` Fallback
