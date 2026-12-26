@@ -166,9 +166,10 @@ Registered via Paper 1.21+ **Brigadier** (`LifecycleEvents.COMMANDS`) with **Spa
   2. **Chromoly Rust (FFM + Rayon):** same ray batches submitted via `RaycastService` (`MSG_BATCH_RAYCAST` / `MSG_BATCH_RAYCAST_ENTITIES`) into `chromoly_core`, Snapshot/Pack Time (on `entities`), Main-Thread Time (`submit` + non-empty `drainCompletions`), and Async Round-Trip Time reported separately (vs. the 50 ms budget), plus net heap delta and allocation rate (`MB/tick` and `MB/s`).
 
 - **Configuration (`plugins/Chromoly/config.yml`):** generated automatically via `saveDefaultConfig()`.
-  - `runtime` (*restart required* — never hot-swapped or resized live): `slab-size-mb` (`16`), `ring-capacity` (`4096`, power of two), `worker-shutdown-timeout-ms` (`2000`).
+  - `runtime` (*restart required* — fixed at startup, never hot-swapped or resized live): `slab-size-mb` (`16`), `ring-size-mb` (`4` MiB per direction = `65,536` × 64-byte slots; power of two in `1..64`), `max-resident-memory-mb` (`128` MiB hard cap for auto-scaled resident Rust state), `worker-shutdown-timeout-ms` (`2000`).
   - `benchmark` (*hot-reloadable*): `default-rays-per-tick` (`4096`), `default-ticks` (`100`), `default-aabb-count` (`512`), `gc-before-phase` (`true`).
   - `diagnostics` (*hot-reloadable*): `warn-missing-native-access` (`true`), `prefix` (`<dark_gray>[</dark_gray><aqua>◆</aqua><dark_gray>]</dark_gray>`).
+- **Backpressure & Telemetry:** All submits are strictly non-blocking (`submitBatchAsync` / `submitEntityBatchAsync`). Fixed rings emit throttled warnings at `>80%` utilization or when full; `/chromoly status` surfaces live command/verdict ring utilization, peak %, full-ring drops, and resident Rust memory usage (`used / cap MB`, peak, and cap rejections).
 
 Both `jar` and `shadowJar` also include `Enable-Native-Access: ALL-UNNAMED` in `META-INF/MANIFEST.MF`, and `ChromolyPlugin.onEnable()` logs a one-line diagnostic tip (when `diagnostics.warn-missing-native-access: true`) if native access is not enabled for `ALL-UNNAMED`.
 
