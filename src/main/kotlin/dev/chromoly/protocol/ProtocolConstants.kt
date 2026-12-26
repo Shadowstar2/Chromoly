@@ -28,6 +28,7 @@ object ProtocolConstants {
     const val STATUS_SLAB_OUT_OF_BOUNDS: Int = 3
     const val STATUS_BAD_ALIGNMENT: Int = 4
     const val STATUS_OUTPUT_TOO_SMALL: Int = 5
+    const val STATUS_RESIDENT_LIMIT_EXCEEDED: Int = 6
 
     // Alignment and ring header offsets (64-byte cache-line isolation)
     const val CACHE_LINE_SIZE: Long = 64L
@@ -49,9 +50,19 @@ object ProtocolConstants {
     const val RING_META_CAPACITY_OFFSET: Long = 8L
     const val RING_META_MASK_OFFSET: Long = 12L
 
-    // Default ring and slab sizes (32 partitions x 512 KiB = 16 MiB -> up to 5,461 rays per single batch)
-    const val DEFAULT_RING_CAPACITY: Int = 4096
+    // Default ring and slab sizes:
+    // - 4 MiB per SPSC ring direction = 65,536 x 64-byte slots (8 MiB total fixed rings)
+    // - 16 MiB payload slab (32 partitions x 512 KiB -> up to 5,461 rays per single batch)
+    // - 128 MiB hard cap for dynamically grown resident Rust state
+    const val DEFAULT_RING_SIZE_MB: Int = 4
+    const val DEFAULT_RING_CAPACITY: Int = 65_536
     const val DEFAULT_SLAB_BYTES: Long = 16L * 1024L * 1024L // 16 MiB
     const val DEFAULT_MAX_IN_FLIGHT: Int = 32
+    const val DEFAULT_MAX_RESIDENT_MEMORY_MB: Int = 128
+    const val DEFAULT_MAX_RESIDENT_BYTES: Long = 128L * 1024L * 1024L // 128 MiB
     const val DEFAULT_SHUTDOWN_TIMEOUT_MS: Long = 2_000L
+
+    // Async backpressure warning thresholds
+    const val RING_HIGH_UTILIZATION_THRESHOLD: Double = 0.80
+    const val HIGH_UTILIZATION_WARN_INTERVAL_NANOS: Long = 5_000_000_000L // 5s throttle
 }

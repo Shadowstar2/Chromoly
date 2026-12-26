@@ -2,7 +2,8 @@
 # ---------------------------------------------------------------------------
 # WARNING: Changes under `runtime` allocate process-wide off-heap memory and
 # control native worker teardown. They REQUIRE a full server restart (Chromoly
-# will NOT hot-swap chromoly_core.dll or resize the shared Arena live).
+# will NOT hot-swap chromoly_core.dll, resize fixed SPSC rings, or resize the
+# shared Arena live).
 # Changes under `benchmark` and `diagnostics` apply live via /chromoly reload.
 # ---------------------------------------------------------------------------
 
@@ -13,11 +14,18 @@ runtime:
   # or slab exhaustion under heavy load. Requires restart.
   slab-size-mb: 16
 
-  # SPSC command/completion ring capacity in slots (MUST be a power of two:
-  # e.g., 256, 512, 1024, 2048, 4096, 8192).
-  # WARNING: Non-power-of-two or extreme values will break startup validation
-  # or waste pinned off-heap memory. Requires restart.
-  ring-capacity: 4096
+  # Fixed size per SPSC ring direction (command and verdict) in MiB.
+  # MUST be a power of two (range: 1..64 MiB; e.g. 1, 2, 4, 8, 16, 32, 64).
+  # Each 64-byte slot holds one frame: 4 MiB = 65,536 slots/direction (8 MiB total).
+  # WARNING: Rings are fixed at startup and never resized live. Very large values
+  # pin extra off-heap memory outside JVM -Xmx. Requires restart.
+  ring-size-mb: 4
+
+  # Hard memory ceiling (MiB) for auto-scaled resident Rust state (entity/rewind
+  # caches and future world/chunk caches; range: 1..16384).
+  # Growth beyond this cap is rejected cleanly without crashing the JVM.
+  # Requires restart.
+  max-resident-memory-mb: 128
 
   # Maximum time (ms) to wait for MSG_SHUTDOWN_ACK and worker join on disable.
   # WARNING: Setting this too low risks incomplete native teardown; Chromoly
@@ -36,9 +44,8 @@ benchmark:
   # the main thread if combined with high rays-per-tick.
   default-ticks: 100
 
-  # Default entity hitbox AABB scene size used by the benchmark.
-  # Note: Chromoly v1.0.0's compiled Rust static scene uses 512 AABBs; changing
-  # this away from 512 logs an amber notice during `/chromoly bench`.
+  # Default entity hitbox AABB scene size used by `/chromoly bench entities`.
+  # Note: `/chromoly bench rays` uses the compiled 512-AABB static Rust scene.
   default-aabb-count: 512
 
   # Run System.gc() before each benchmark phase to reduce mid-run GC skew on

@@ -1,5 +1,6 @@
 package dev.chromoly.ffi
 
+import dev.chromoly.protocol.ProtocolConstants
 import dev.chromoly.protocol.ProtocolLayouts
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -10,6 +11,19 @@ import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Snapshot of dynamically grown resident Rust memory usage reported by `chromoly_resident_stats`.
+ */
+data class ResidentMemoryStats(
+    val usedBytes: Long,
+    val peakBytes: Long,
+    val capBytes: Long,
+    val rejectedAllocs: Long,
+) {
+    val utilizationPct: Double
+        get() = if (capBytes > 0L) (usedBytes.toDouble() / capBytes.toDouble()) * 100.0 else 0.0
+}
 
 /**
  * Abstraction over the native Rust worker exports so runtime lifecycle tests can also
@@ -24,7 +38,12 @@ interface NativeBridge : AutoCloseable {
         cmdRing: MemorySegment,
         cplRing: MemorySegment,
         slab: MemorySegment,
+        maxResidentBytes: Long = ProtocolConstants.DEFAULT_MAX_RESIDENT_BYTES,
     ): MemorySegment
+
+    /** Reads current resident Rust memory statistics for [handle]. */
+    fun residentStats(handle: MemorySegment): ResidentMemoryStats =
+        ResidentMemoryStats(usedBytes = 0L, peakBytes = 0L, capBytes = 0L, rejectedAllocs = 0L)
 
     /**
      * Waits up to [timeoutMs] for the worker thread to exit and joins it.
@@ -44,6 +63,8 @@ class ChromolyNative private constructor(
     private val abiVersionHandle: MethodHandle,
     private val structSizesHandle: MethodHandle,
     private val startHandle: MethodHandle,
+    private val startWithConfigHandle: MethodHandle?,
+    private val residentStatsHandle: MethodHandle?,
     private val joinHandle: MethodHandle,
 ) : NativeBridge {
     override fun abiVersion(): Int = abiVersionHandle.invokeExact() as Int
@@ -76,19 +97,57 @@ class ChromolyNative private constructor(
         cmdRing: MemorySegment,
         cplRing: MemorySegment,
         slab: MemorySegment,
+        maxResidentBytes: Long,
     ): MemorySegment {
-        val handle = startHandle.invokeExact(
-            cmdRing,
-            cmdRing.byteSize(),
-            cplRing,
-            cplRing.byteSize(),
-            slab,
-            slab.byteSize(),
-        ) as MemorySegment
+        val handle = if (startWithConfigHandle != null) {
+            startWithConfigHandle.invokeExact(
+                cmdRing,
+                cmdRing.byteSize(),
+                cplRing,
+                cplRing.byteSize(),
+                slab,
+                slab.byteSize(),
+                maxResidentBytes,
+            ) as MemorySegment
+        } else {
+            startHandle.invokeExact(
+                cmdRing,
+                cmdRing.byteSize(),
+                cplRing,
+                cplRing.byteSize(),
+                slab,
+                slab.byteSize(),
+            ) as MemorySegment
+        }
         check(handle != MemorySegment.NULL && handle.address() != 0L) {
             "chromoly_start returned null (invalid alignment, magic, version, or ring capacity)"
         }
         return handle
+    }
+
+    override fun residentStats(handle: MemorySegment): ResidentMemoryStats {
+        val fn = residentStatsHandle ?: return super.residentStats(handle)
+        if (handle == MemorySegment.NULL || handle.address() == 0L) {
+            return super.residentStats(handle)
+        }
+        return Arena.ofConfined().use { tmp ->
+            val outUsed = tmp.allocate(ProtocolLayouts.LE_LONG)
+            val outPeak = tmp.allocate(ProtocolLayouts.LE_LONG)
+            val outCap = tmp.allocate(ProtocolLayouts.LE_LONG)
+            val outRejected = tmp.allocate(ProtocolLayouts.LE_LONG)
+
+            val rc = fn.invokeExact(handle, outUsed, outPeak, outCap, outRejected) as Int
+            if (rc != 0) {
+                super.residentStats(handle)
+            } else {
+                ResidentMemoryStats(
+                    usedBytes = outUsed.get(ProtocolLayouts.LE_LONG, 0L),
+                    peakBytes = outPeak.get(ProtocolLayouts.LE_LONG, 0L),
+                    capBytes = outCap.get(ProtocolLayouts.LE_LONG, 0L),
+                    rejectedAllocs = outRejected.get(ProtocolLayouts.LE_LONG, 0L),
+                )
+            }
+        }
     }
 
     override fun join(handle: MemorySegment, timeoutMs: Long): Int =
@@ -119,6 +178,9 @@ class ChromolyNative private constructor(
                     return linker.downcallHandle(symbol, descriptor)
                 }
 
+                fun optionalDowncall(name: String, descriptor: FunctionDescriptor): MethodHandle? =
+                    lookup.find(name).map { symbol -> linker.downcallHandle(symbol, descriptor) }.orElse(null)
+
                 val abiVersion = downcall(
                     "chromoly_abi_version",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT),
@@ -145,6 +207,30 @@ class ChromolyNative private constructor(
                         ValueLayout.JAVA_LONG,
                     ),
                 )
+                val startWithConfig = optionalDowncall(
+                    "chromoly_start_with_config",
+                    FunctionDescriptor.of(
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_LONG,
+                    ),
+                )
+                val residentStats = optionalDowncall(
+                    "chromoly_resident_stats",
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                    ),
+                )
                 val join = downcall(
                     "chromoly_join",
                     FunctionDescriptor.of(
@@ -154,7 +240,7 @@ class ChromolyNative private constructor(
                     ),
                 )
 
-                ChromolyNative(abiVersion, structSizes, start, join)
+                ChromolyNative(abiVersion, structSizes, start, startWithConfig, residentStats, join)
             }
         }
     }
